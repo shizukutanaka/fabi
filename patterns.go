@@ -48,6 +48,7 @@ func loadPatterns() *patternSet {
 			if err := json.Unmarshal(b, &user); err == nil {
 				ps.ExePatterns = append(ps.ExePatterns, user.ExePatterns...)
 				ps.CmdPatterns = append(ps.CmdPatterns, user.CmdPatterns...)
+				ps.ScriptHosts = append(ps.ScriptHosts, user.ScriptHosts...)
 				ps.Ports = append(ps.Ports, user.Ports...)
 				ps.ScanDirs = append(ps.ScanDirs, user.ScanDirs...)
 				ps.ModelRoots = append(ps.ModelRoots, user.ModelRoots...)
