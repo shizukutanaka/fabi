@@ -67,6 +67,18 @@ func loadPatterns() *patternSet {
 	return ps
 }
 
+func readUserPatterns(path string) (patternSet, error) {
+	var user patternSet
+	b, err := os.ReadFile(path)
+	if err != nil {
+		return user, nil
+	}
+	if err := json.Unmarshal(b, &user); err != nil {
+		return user, err
+	}
+	return user, nil
+}
+
 // runPattern — Marketplace seed: users extend detection through data,
 // not code. `fabi pattern add <field> <value>` writes to
 // ~/.fabi/patterns.json, which loadPatterns merges on next scan.
@@ -81,9 +93,12 @@ func runPattern(args []string) {
 	}
 	path := filepath.Join(dir, "patterns.json")
 
-	var user patternSet
-	if b, err := os.ReadFile(path); err == nil {
-		json.Unmarshal(b, &user)
+	user, err := readUserPatterns(path)
+	if err != nil {
+		fmt.Fprintf(os.Stderr,
+			"fabi: %s is malformed (%v) — refusing to overwrite user patterns\n",
+			path, err)
+		return
 	}
 
 	if len(args) == 0 || args[0] == "list" {
