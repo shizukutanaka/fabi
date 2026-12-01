@@ -1,6 +1,15 @@
 package main
 
-import "testing"
+import (
+	"encoding/json"
+	"fmt"
+	"io"
+	"net"
+	"os"
+	"path/filepath"
+	"strings"
+	"testing"
+)
 
 func TestServeRequestAllowed(t *testing.T) {
 	cases := []struct {
@@ -34,4 +43,107 @@ func TestServeRequestAllowed(t *testing.T) {
 				c.name, c.method, c.path, c.host, c.origin, c.fetchSite, got, c.want)
 		}
 	}
+}
+
+func TestServePatternPostRefusesMalformedUserFile(t *testing.T) {
+	dir := t.TempDir()
+	t.Setenv("FABI_HOME", dir)
+	path := filepath.Join(dir, "patterns.json")
+	broken := []byte(`{"exePatterns": [`)
+	if err := os.WriteFile(path, broken, 0644); err != nil {
+		t.Fatal(err)
+	}
+
+	status, body := callServePattern(t, `{"field":"exe","value":"new.exe"}`, true)
+
+	got, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if string(got) != string(broken) {
+		t.Fatalf("malformed patterns.json was overwritten\nbefore: %q\nafter:  %q", broken, got)
+	}
+	if status != 500 {
+		t.Fatalf("status = %d, want 500; body %q", status, body)
+	}
+	if !strings.Contains(body, path) || !strings.Contains(body, "unexpected end of JSON input") {
+		t.Fatalf("error lacks path or parse error: %q", body)
+	}
+}
+
+func TestServePatternGetRefusesMalformedUserFile(t *testing.T) {
+	dir := t.TempDir()
+	t.Setenv("FABI_HOME", dir)
+	path := filepath.Join(dir, "patterns.json")
+	broken := []byte(`{"exePatterns": [`)
+	if err := os.WriteFile(path, broken, 0644); err != nil {
+		t.Fatal(err)
+	}
+
+	status, body := callServePattern(t, "", false)
+
+	if status != 500 {
+		t.Fatalf("status = %d, want 500; body %q", status, body)
+	}
+	if strings.Contains(body, "user_patterns") {
+		t.Fatalf("malformed file was presented as an empty pattern list: %q", body)
+	}
+	if !strings.Contains(body, path) || !strings.Contains(body, "unexpected end of JSON input") {
+		t.Fatalf("error lacks path or parse error: %q", body)
+	}
+}
+
+func TestServePatternPostAddsToValidUserFile(t *testing.T) {
+	dir := t.TempDir()
+	t.Setenv("FABI_HOME", dir)
+	path := filepath.Join(dir, "patterns.json")
+	initial := []byte(`{"exePatterns":["existing.exe"]}`)
+	if err := os.WriteFile(path, initial, 0644); err != nil {
+		t.Fatal(err)
+	}
+
+	status, body := callServePattern(t, `{"field":"exe","value":"new.exe"}`, true)
+
+	if status != 200 {
+		t.Fatalf("status = %d, want 200; body %q", status, body)
+	}
+	b, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var got patternSet
+	if err := json.Unmarshal(b, &got); err != nil {
+		t.Fatalf("written patterns.json is invalid: %v\n%s", err, b)
+	}
+	if !hasString(got.ExePatterns, "existing.exe") || !hasString(got.ExePatterns, "new.exe") {
+		t.Fatalf("written exe patterns = %v, want existing.exe and new.exe", got.ExePatterns)
+	}
+}
+
+func callServePattern(t *testing.T, body string, write bool) (int, string) {
+	t.Helper()
+	client, server := net.Pipe()
+	done := make(chan struct{})
+	go func() {
+		servePattern(server, body, "", write)
+		server.Close()
+		close(done)
+	}()
+	out, err := io.ReadAll(client)
+	if err != nil {
+		t.Fatal(err)
+	}
+	client.Close()
+	<-done
+
+	head, respBody, ok := strings.Cut(string(out), "\r\n\r\n")
+	if !ok {
+		t.Fatalf("malformed HTTP response: %q", out)
+	}
+	statusLine, _, _ := strings.Cut(head, "\r\n")
+	var status int
+	if _, err := fmt.Sscanf(statusLine, "HTTP/1.1 %d", &status); err != nil {
+		t.Fatalf("malformed HTTP status line %q: %v", statusLine, err)
+	}
+	return status, respBody
 }
