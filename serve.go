@@ -542,9 +542,16 @@ func servePattern(conn net.Conn, body, query string, write bool) {
 		return
 	}
 	path := filepath.Join(dir, "patterns.json")
-	var user patternSet
-	if b, err := os.ReadFile(path); err == nil {
-		json.Unmarshal(b, &user)
+	user, err := readUserPatterns(path)
+	if err != nil {
+		reason := "user patterns unavailable"
+		if write {
+			reason = "refusing to overwrite user patterns"
+		}
+		writeJSON(conn, 500, map[string]string{
+			"error": fmt.Sprintf("%s is malformed (%v) — %s", path, err, reason),
+		})
+		return
 	}
 	if !write {
 		writeJSON(conn, 200, map[string]any{"user_patterns": user})
