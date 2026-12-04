@@ -3,6 +3,7 @@ package main
 import (
 	_ "embed"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"os"
 	"os/exec"
@@ -164,20 +165,23 @@ func runPattern(args []string) {
 // same patternSet shape) and merges it into the user file. The real
 // marketplace: detection knowledge shared as data, never code.
 // Fetch via curl — present on all supported OSes, no TLS deps added.
-func installPatternPack(url, path string, user *patternSet) {
+func installPatternPack(url, path string, user *patternSet) error {
 	if !strings.HasPrefix(url, "http://") && !strings.HasPrefix(url, "https://") {
-		fmt.Println(tr("pattern.need.url"))
-		return
+		err := errors.New(tr("pattern.need.url"))
+		fmt.Println(err)
+		return err
 	}
 	out, err := exec.Command("curl", "-sfL", "--max-time", "15", url).Output()
 	if err != nil {
-		fmt.Println(trf("pattern.fetchfail", err))
-		return
+		err = errors.New(trf("pattern.fetchfail", err))
+		fmt.Println(err)
+		return err
 	}
 	var pack patternSet
 	if err := json.Unmarshal(out, &pack); err != nil {
-		fmt.Println(tr("pattern.notpack"))
-		return
+		err = errors.New(tr("pattern.notpack"))
+		fmt.Println(err)
+		return err
 	}
 	user.ExePatterns = append(user.ExePatterns, pack.ExePatterns...)
 	user.CmdPatterns = append(user.CmdPatterns, pack.CmdPatterns...)
@@ -192,14 +196,16 @@ func installPatternPack(url, path string, user *patternSet) {
 		len(pack.Ports) + len(pack.ScanDirs) + len(pack.ModelRoots) +
 		len(pack.PkgAITools) + len(pack.PkgRuntimes)
 	if n == 0 {
-		fmt.Println(tr("pattern.pacitempty"))
-		return
+		err := errors.New(tr("pattern.pacitempty"))
+		fmt.Println(err)
+		return err
 	}
 	b, _ := json.MarshalIndent(user, "", "  ")
 	if err := os.WriteFile(path, b, 0644); err != nil {
 		fmt.Println("fabi pattern install:", err)
-		return
+		return err
 	}
 	activePatterns = nil
 	fmt.Println(trf("pattern.packmerged", n))
+	return nil
 }

@@ -567,7 +567,10 @@ func servePattern(conn net.Conn, body, query string, write bool) {
 		return
 	}
 	if req.URL != "" {
-		installPatternPack(req.URL, path, &user)
+		if err := installPatternPack(req.URL, path, &user); err != nil {
+			writeJSON(conn, 500, map[string]string{"error": err.Error()})
+			return
+		}
 		writeJSON(conn, 200, map[string]any{"installed": req.URL})
 		return
 	}
