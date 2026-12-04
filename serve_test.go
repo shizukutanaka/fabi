@@ -120,6 +120,41 @@ func TestServePatternPostAddsToValidUserFile(t *testing.T) {
 	}
 }
 
+func TestServePatternPostInstallFailure(t *testing.T) {
+	dir := t.TempDir()
+	t.Setenv("FABI_HOME", dir)
+	path := filepath.Join(dir, "patterns.json")
+	initial := []byte(`{"exePatterns":["existing.exe"]}`)
+	if err := os.WriteFile(path, initial, 0644); err != nil {
+		t.Fatal(err)
+	}
+
+	status, body := callServePattern(t, `{"url":"http://127.0.0.1:1/patterns.json"}`, true)
+
+	got, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if string(got) != string(initial) {
+		t.Fatalf("patterns.json changed after failed install\nbefore: %q\nafter:  %q", initial, got)
+	}
+	if status != 500 {
+		t.Fatalf("status = %d, want 500; body %q", status, body)
+	}
+	if strings.Contains(body, "installed") {
+		t.Fatalf("failed install response claims success: %q", body)
+	}
+	var resp struct {
+		Error string `json:"error"`
+	}
+	if err := json.Unmarshal([]byte(body), &resp); err != nil {
+		t.Fatalf("error response is not JSON: %v; body %q", err, body)
+	}
+	if resp.Error == "" {
+		t.Fatalf("failed install response has an empty error: %q", body)
+	}
+}
+
 func callServePattern(t *testing.T, body string, write bool) (int, string) {
 	t.Helper()
 	client, server := net.Pipe()
