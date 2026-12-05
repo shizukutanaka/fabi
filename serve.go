@@ -590,6 +590,9 @@ func servePattern(conn net.Conn, body, query string, write bool) {
 // addPatternField appends to a user patternSet by field name —
 // shared logic for the CLI and API pattern commands.
 func addPatternField(user *patternSet, field, value string) error {
+	if strings.TrimSpace(value) == "" {
+		return fmt.Errorf("value must not be empty")
+	}
 	switch field {
 	case "exe":
 		user.ExePatterns = append(user.ExePatterns, value)
@@ -611,8 +614,11 @@ func addPatternField(user *patternSet, field, value string) error {
 			name = value[:i]
 			fmt.Sscanf(value[i+1:], "%d", &port)
 		}
-		if port <= 0 {
-			return fmt.Errorf("port needs name:port, e.g. myservice:9000")
+		if strings.TrimSpace(name) == "" {
+			return fmt.Errorf("port needs a non-empty name, e.g. myservice:9000")
+		}
+		if port <= 0 || port > 65535 {
+			return fmt.Errorf("port needs name:port with port 1-65535, e.g. myservice:9000")
 		}
 		user.Ports = append(user.Ports, portTarget{Port: port, Name: name})
 	default:

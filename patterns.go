@@ -28,6 +28,47 @@ type patternSet struct {
 	PkgRuntimes []string     `json:"pkgRuntimes"`
 }
 
+func normalizePatternSet(ps *patternSet) int {
+	removed := 0
+	cleanStrings := func(xs []string) []string {
+		if len(xs) == 0 {
+			return xs
+		}
+		out := make([]string, 0, len(xs))
+		for _, x := range xs {
+			if strings.TrimSpace(x) == "" {
+				removed++
+				continue
+			}
+			out = append(out, x)
+		}
+		return out
+	}
+	ps.ExePatterns = cleanStrings(ps.ExePatterns)
+	ps.CmdPatterns = cleanStrings(ps.CmdPatterns)
+	ps.ScriptHosts = cleanStrings(ps.ScriptHosts)
+	ps.ScanDirs = cleanStrings(ps.ScanDirs)
+	ps.ModelRoots = cleanStrings(ps.ModelRoots)
+	ps.PkgAITools = cleanStrings(ps.PkgAITools)
+	ps.PkgRuntimes = cleanStrings(ps.PkgRuntimes)
+	if len(ps.Ports) > 0 {
+		ports := make([]portTarget, 0, len(ps.Ports))
+		for _, p := range ps.Ports {
+			if p.Port < 1 || p.Port > 65535 || strings.TrimSpace(p.Name) == "" {
+				removed++
+				continue
+			}
+			ports = append(ports, p)
+		}
+		ps.Ports = ports
+	}
+	return removed
+}
+
+func warnInvalidPatternElements(source string, n int) {
+	fmt.Fprintf(os.Stderr, "fabi: %s has %d invalid pattern element(s) — ignored\n", source, n)
+}
+
 var activePatterns *patternSet
 
 func loadPatterns() *patternSet {
@@ -47,6 +88,9 @@ func loadPatterns() *patternSet {
 		if b, err := os.ReadFile(path); err == nil {
 			var user patternSet
 			if err := json.Unmarshal(b, &user); err == nil {
+				if n := normalizePatternSet(&user); n > 0 {
+					warnInvalidPatternElements(path, n)
+				}
 				ps.ExePatterns = append(ps.ExePatterns, user.ExePatterns...)
 				ps.CmdPatterns = append(ps.CmdPatterns, user.CmdPatterns...)
 				ps.ScriptHosts = append(ps.ScriptHosts, user.ScriptHosts...)
@@ -76,6 +120,9 @@ func readUserPatterns(path string) (patternSet, error) {
 	}
 	if err := json.Unmarshal(b, &user); err != nil {
 		return user, err
+	}
+	if n := normalizePatternSet(&user); n > 0 {
+		warnInvalidPatternElements(path, n)
 	}
 	return user, nil
 }
@@ -182,6 +229,9 @@ func installPatternPack(url, path string, user *patternSet) error {
 		err = errors.New(tr("pattern.notpack"))
 		fmt.Println(err)
 		return err
+	}
+	if n := normalizePatternSet(&pack); n > 0 {
+		warnInvalidPatternElements(url, n)
 	}
 	user.ExePatterns = append(user.ExePatterns, pack.ExePatterns...)
 	user.CmdPatterns = append(user.CmdPatterns, pack.CmdPatterns...)

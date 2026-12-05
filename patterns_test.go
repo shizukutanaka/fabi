@@ -1,7 +1,10 @@
 package main
 
 import (
+	"encoding/json"
 	"io"
+	"net/http"
+	"net/http/httptest"
 	"os"
 	"path/filepath"
 	"strings"
@@ -39,6 +42,165 @@ func hasString(xs []string, want string) bool {
 		}
 	}
 	return false
+}
+
+func hasPort(xs []portTarget, name string, port int) bool {
+	for _, x := range xs {
+		if x.Name == name && x.Port == port {
+			return true
+		}
+	}
+	return false
+}
+
+func TestInvalidUserPatternElementsAreDropped(t *testing.T) {
+	dir := t.TempDir()
+	t.Setenv("FABI_HOME", dir)
+	path := filepath.Join(dir, "patterns.json")
+	data := []byte(`{
+  "exePatterns": ["user-ai-tool.exe", null, " ", "\t"],
+  "cmdPatterns": [null, "user-cmd"],
+  "scriptHosts": [""],
+  "scanDirs": [" "],
+  "modelRoots": [null],
+  "pkgAITools": [""],
+  "pkgRuntimes": ["\n"],
+  "ports": [
+    {"name":"user-service","port":12345},
+    {"name":"too-high","port":65536},
+    {"name":"zero","port":0},
+    {"name":"negative","port":-5},
+    {"name":"","port":8080},
+    {"name":"   ","port":8081}
+  ]
+}`)
+	if err := os.WriteFile(path, data, 0644); err != nil {
+		t.Fatal(err)
+	}
+
+	old := activePatterns
+	activePatterns = nil
+	defer func() { activePatterns = old }()
+
+	assertNoBlankStrings := func(name string, xs []string) {
+		t.Helper()
+		for _, x := range xs {
+			if strings.TrimSpace(x) == "" {
+				t.Errorf("%s still contains a blank pattern: %q", name, xs)
+			}
+		}
+	}
+	assertValidPatternSet := func(name string, ps patternSet) {
+		t.Helper()
+		assertNoBlankStrings(name+".exePatterns", ps.ExePatterns)
+		assertNoBlankStrings(name+".cmdPatterns", ps.CmdPatterns)
+		assertNoBlankStrings(name+".scriptHosts", ps.ScriptHosts)
+		assertNoBlankStrings(name+".scanDirs", ps.ScanDirs)
+		assertNoBlankStrings(name+".modelRoots", ps.ModelRoots)
+		assertNoBlankStrings(name+".pkgAITools", ps.PkgAITools)
+		assertNoBlankStrings(name+".pkgRuntimes", ps.PkgRuntimes)
+		for _, p := range ps.Ports {
+			if p.Port < 1 || p.Port > 65535 || strings.TrimSpace(p.Name) == "" {
+				t.Errorf("%s.ports still contains an invalid target: %+v", name, p)
+			}
+		}
+	}
+
+	var merged *patternSet
+	stderr := captureStderr(t, func() {
+		merged = loadPatterns()
+	})
+
+	if !hasString(merged.ExePatterns, "user-ai-tool.exe") || !hasString(merged.CmdPatterns, "user-cmd") {
+		t.Fatalf("valid user patterns missing after normalization: exe=%v cmd=%v", merged.ExePatterns, merged.CmdPatterns)
+	}
+	if !hasPort(merged.Ports, "user-service", 12345) {
+		t.Fatalf("valid user port missing after normalization: %v", merged.Ports)
+	}
+	assertValidPatternSet("merged", *merged)
+	if !strings.Contains(stderr, path) || !strings.Contains(stderr, "invalid pattern element") {
+		t.Fatalf("normalization warning lacks path or reason: %q", stderr)
+	}
+
+	var user patternSet
+	var readErr error
+	stderr = captureStderr(t, func() {
+		user, readErr = readUserPatterns(path)
+	})
+	if readErr != nil {
+		t.Fatal(readErr)
+	}
+	assertValidPatternSet("user", user)
+	if !strings.Contains(stderr, path) || !strings.Contains(stderr, "invalid pattern element") {
+		t.Fatalf("readUserPatterns warning lacks path or reason: %q", stderr)
+	}
+}
+
+func TestInstallPatternPackMergesOnlyValidElements(t *testing.T) {
+	dir := t.TempDir()
+	mixed := `{
+  "exePatterns": ["pack-ai-tool.exe", null, " "],
+  "cmdPatterns": ["pack-cmd", null],
+  "scriptHosts": [" "],
+  "scanDirs": [""],
+  "modelRoots": [null],
+  "pkgAITools": [" "],
+  "pkgRuntimes": [""],
+  "ports": [
+    {"name":"pack-service","port":12346},
+    {"name":"too-high","port":65536},
+    {"name":"","port":1}
+  ]
+}`
+	invalidOnly := `{"exePatterns":[null," "],"ports":[{"name":"bad","port":0}]}`
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/invalid" {
+			_, _ = io.WriteString(w, invalidOnly)
+			return
+		}
+		_, _ = io.WriteString(w, mixed)
+	}))
+	defer server.Close()
+
+	path := filepath.Join(dir, "patterns.json")
+	var user patternSet
+	var installErr error
+	stderr := captureStderr(t, func() {
+		installErr = installPatternPack(server.URL+"/mixed", path, &user)
+	})
+	if installErr != nil {
+		t.Fatal(installErr)
+	}
+	b, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var got patternSet
+	if err := json.Unmarshal(b, &got); err != nil {
+		t.Fatalf("installed patterns.json is invalid: %v\n%s", err, b)
+	}
+	if len(got.ExePatterns) != 1 || got.ExePatterns[0] != "pack-ai-tool.exe" ||
+		len(got.CmdPatterns) != 1 || got.CmdPatterns[0] != "pack-cmd" {
+		t.Fatalf("invalid string elements were installed: %s", b)
+	}
+	if len(got.Ports) != 1 || got.Ports[0].Name != "pack-service" || got.Ports[0].Port != 12346 {
+		t.Fatalf("invalid ports were installed: %s", b)
+	}
+	if len(got.ScriptHosts)+len(got.ScanDirs)+len(got.ModelRoots)+len(got.PkgAITools)+len(got.PkgRuntimes) != 0 {
+		t.Fatalf("blank-only lists were installed: %s", b)
+	}
+	if !strings.Contains(stderr, server.URL+"/mixed") || !strings.Contains(stderr, "invalid pattern element") {
+		t.Fatalf("pack normalization warning lacks URL or reason: %q", stderr)
+	}
+
+	invalidPath := filepath.Join(dir, "invalid-patterns.json")
+	var invalidUser patternSet
+	if err := installPatternPack(server.URL+"/invalid", invalidPath, &invalidUser); err == nil {
+		t.Fatal("pack with only invalid elements was accepted")
+	}
+	if _, err := os.Stat(invalidPath); !os.IsNotExist(err) {
+		t.Fatalf("invalid-only pack wrote a user file: %v", err)
+	}
 }
 
 func TestRunPatternAddRefusesMalformedUserFile(t *testing.T) {
