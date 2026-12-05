@@ -155,6 +155,57 @@ func TestServePatternPostInstallFailure(t *testing.T) {
 	}
 }
 
+func TestAddPatternFieldRejectsInvalidElements(t *testing.T) {
+	cases := []struct {
+		name  string
+		field string
+		value string
+	}{
+		{"empty exe", "exe", ""},
+		{"blank exe", "exe", " \t"},
+		{"port zero", "port", "svc:0"},
+		{"port negative", "port", "svc:-5"},
+		{"port too high", "port", "svc:65536"},
+		{"port without name", "port", ":9000"},
+		{"port blank name", "port", "  :9000"},
+	}
+	for _, c := range cases {
+		var user patternSet
+		if err := addPatternField(&user, c.field, c.value); err == nil {
+			t.Errorf("%s: addPatternField(%q, %q) accepted an invalid element", c.name, c.field, c.value)
+		}
+	}
+
+	var user patternSet
+	if err := addPatternField(&user, "port", "svc:65535"); err != nil {
+		t.Fatalf("valid upper-bound port rejected: %v", err)
+	}
+	if !hasPort(user.Ports, "svc", 65535) {
+		t.Fatalf("valid port was not added: %v", user.Ports)
+	}
+}
+
+func TestServePatternPostRejectsEmptyValues(t *testing.T) {
+	dir := t.TempDir()
+	t.Setenv("FABI_HOME", dir)
+	path := filepath.Join(dir, "patterns.json")
+
+	bodies := []string{
+		`{"field":"exe","value":""}`,
+		`{"field":"exe","value":" \t"}`,
+		`{"field":"exe","value":null}`,
+	}
+	for _, reqBody := range bodies {
+		status, body := callServePattern(t, reqBody, true)
+		if status != 400 {
+			t.Fatalf("%s: status = %d, want 400; body %q", reqBody, status, body)
+		}
+	}
+	if _, err := os.Stat(path); !os.IsNotExist(err) {
+		t.Fatalf("patterns.json exists after rejected adds: %v", err)
+	}
+}
+
 func callServePattern(t *testing.T, body string, write bool) (int, string) {
 	t.Helper()
 	client, server := net.Pipe()
