@@ -136,6 +136,113 @@ func TestInvalidUserPatternElementsAreDropped(t *testing.T) {
 	}
 }
 
+func TestUnknownUserPatternFieldsAreSurfaced(t *testing.T) {
+	tests := []struct {
+		name    string
+		data    string
+		unknown string
+	}{
+		{
+			name: "top-level typo",
+			data: `{
+  "exePattern": ["typo-user-ai-tool.exe"],
+  "cmdPatterns": ["valid-cmd-should-not-merge"]
+}`,
+			unknown: `"exePattern"`,
+		},
+		{
+			name: "nested port typo",
+			data: `{
+  "cmdPatterns": ["valid-cmd-should-not-merge"],
+  "ports": [{"name":"user-service","port":12345,"porrt":12346}]
+}`,
+			unknown: `"porrt"`,
+		},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			dir := t.TempDir()
+			t.Setenv("FABI_HOME", dir)
+			path := filepath.Join(dir, "patterns.json")
+			if err := os.WriteFile(path, []byte(tc.data), 0644); err != nil {
+				t.Fatal(err)
+			}
+
+			old := activePatterns
+			activePatterns = nil
+			defer func() { activePatterns = old }()
+
+			var merged *patternSet
+			stderr := captureStderr(t, func() {
+				merged = loadPatterns()
+			})
+			if hasString(merged.CmdPatterns, "valid-cmd-should-not-merge") {
+				t.Fatalf("user patterns from a file with an unknown field were merged: %v", merged.CmdPatterns)
+			}
+			if !strings.Contains(stderr, path) || !strings.Contains(stderr, "malformed") || !strings.Contains(stderr, tc.unknown) {
+				t.Fatalf("unknown field was not surfaced in loadPatterns warning: %q", stderr)
+			}
+
+			if _, err := readUserPatterns(path); err == nil {
+				t.Fatal("readUserPatterns accepted a file with an unknown field")
+			} else if !strings.Contains(err.Error(), "unknown field") || !strings.Contains(err.Error(), tc.unknown) {
+				t.Fatalf("readUserPatterns error does not identify the unknown field: %v", err)
+			}
+		})
+	}
+}
+
+func TestKnownUserPatternFieldsStillLoad(t *testing.T) {
+	dir := t.TempDir()
+	t.Setenv("FABI_HOME", dir)
+	path := filepath.Join(dir, "patterns.json")
+	data := []byte(`{
+  "exePatterns": ["known-user-ai-tool.exe"],
+  "cmdPatterns": ["known-user-cmd"],
+  "scriptHosts": ["known-user-script-host"],
+  "ports": [{"name":"known-user-service","port":12345}],
+  "scanDirs": ["known-user-scan-dir"],
+  "modelRoots": ["known-user-model-root"],
+  "pkgAITools": ["known-user-ai-package"],
+  "pkgRuntimes": ["known-user-runtime"]
+}`)
+	if err := os.WriteFile(path, data, 0644); err != nil {
+		t.Fatal(err)
+	}
+
+	old := activePatterns
+	activePatterns = nil
+	defer func() { activePatterns = old }()
+
+	merged := loadPatterns()
+	if !hasString(merged.ExePatterns, "known-user-ai-tool.exe") ||
+		!hasString(merged.CmdPatterns, "known-user-cmd") ||
+		!hasString(merged.ScriptHosts, "known-user-script-host") ||
+		!hasString(merged.ScanDirs, "known-user-scan-dir") ||
+		!hasString(merged.ModelRoots, "known-user-model-root") ||
+		!hasString(merged.PkgAITools, "known-user-ai-package") ||
+		!hasString(merged.PkgRuntimes, "known-user-runtime") ||
+		!hasPort(merged.Ports, "known-user-service", 12345) {
+		t.Fatalf("known user pattern fields were not merged: %+v", merged)
+	}
+
+	var user patternSet
+	var readErr error
+	stderr := captureStderr(t, func() {
+		user, readErr = readUserPatterns(path)
+	})
+	if readErr != nil {
+		t.Fatal(readErr)
+	}
+	if stderr != "" {
+		t.Fatalf("valid user patterns produced a warning: %q", stderr)
+	}
+	if !hasString(user.ExePatterns, "known-user-ai-tool.exe") || !hasPort(user.Ports, "known-user-service", 12345) {
+		t.Fatalf("readUserPatterns dropped valid fields: %+v", user)
+	}
+}
+
 func TestInstallPatternPackMergesOnlyValidElements(t *testing.T) {
 	dir := t.TempDir()
 	mixed := `{

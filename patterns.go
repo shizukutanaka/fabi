@@ -1,6 +1,7 @@
 package main
 
 import (
+	"bytes"
 	_ "embed"
 	"encoding/json"
 	"errors"
@@ -71,6 +72,15 @@ func warnInvalidPatternElements(source string, n int) {
 
 var activePatterns *patternSet
 
+func decodeUserPatternSet(b []byte, user *patternSet) error {
+	if err := json.Unmarshal(b, user); err != nil {
+		return err
+	}
+	dec := json.NewDecoder(bytes.NewReader(b))
+	dec.DisallowUnknownFields()
+	return dec.Decode(user)
+}
+
 func loadPatterns() *patternSet {
 	if activePatterns != nil {
 		return activePatterns
@@ -87,7 +97,7 @@ func loadPatterns() *patternSet {
 		path := filepath.Join(dir, "patterns.json")
 		if b, err := os.ReadFile(path); err == nil {
 			var user patternSet
-			if err := json.Unmarshal(b, &user); err == nil {
+			if err := decodeUserPatternSet(b, &user); err == nil {
 				if n := normalizePatternSet(&user); n > 0 {
 					warnInvalidPatternElements(path, n)
 				}
@@ -118,7 +128,7 @@ func readUserPatterns(path string) (patternSet, error) {
 	if err != nil {
 		return user, nil
 	}
-	if err := json.Unmarshal(b, &user); err != nil {
+	if err := decodeUserPatternSet(b, &user); err != nil {
 		return user, err
 	}
 	if n := normalizePatternSet(&user); n > 0 {
