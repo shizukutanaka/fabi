@@ -310,6 +310,67 @@ func TestInstallPatternPackMergesOnlyValidElements(t *testing.T) {
 	}
 }
 
+func TestInstallPatternPackRejectsUnknownFields(t *testing.T) {
+	tests := []struct {
+		name     string
+		data     string
+		unknown  string
+		existing bool
+	}{
+		{
+			name:    "top-level typo",
+			data:    `{"exePatternz":["pack-ai-tool.exe"],"cmdPatterns":["should-not-merge"]}`,
+			unknown: `"exePatternz"`,
+		},
+		{
+			name:     "nested port typo",
+			data:     `{"ports":[{"name":"pack-service","port":12346,"porrt":12347}]}`,
+			unknown:  `"porrt"`,
+			existing: true,
+		},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				_, _ = io.WriteString(w, tc.data)
+			}))
+			defer server.Close()
+
+			dir := t.TempDir()
+			path := filepath.Join(dir, "patterns.json")
+			var before []byte
+			if tc.existing {
+				before = []byte(`{"cmdPatterns":["keep-me"]}`)
+				if err := os.WriteFile(path, before, 0644); err != nil {
+					t.Fatal(err)
+				}
+			}
+
+			var user patternSet
+			err := installPatternPack(server.URL, path, &user)
+			if err == nil {
+				t.Fatal("pack with an unknown field was accepted")
+			}
+			if !strings.Contains(err.Error(), tr("pattern.notpack")) || !strings.Contains(err.Error(), tc.unknown) {
+				t.Fatalf("error does not identify both pattern.notpack and the unknown field: %v", err)
+			}
+
+			if tc.existing {
+				after, readErr := os.ReadFile(path)
+				if readErr != nil {
+					t.Fatal(readErr)
+				}
+				if string(after) != string(before) {
+					t.Fatalf("rejected pack changed the user file\nbefore: %q\nafter:  %q", before, after)
+				}
+			} else if _, statErr := os.Stat(path); !os.IsNotExist(statErr) {
+				t.Fatalf("rejected pack wrote a user file: %v", statErr)
+			}
+		})
+	}
+}
+
 func TestRunPatternAddRefusesMalformedUserFile(t *testing.T) {
 	dir := t.TempDir()
 	t.Setenv("FABI_HOME", dir)
