@@ -235,8 +235,8 @@ func installPatternPack(url, path string, user *patternSet) error {
 		return err
 	}
 	var pack patternSet
-	if err := json.Unmarshal(out, &pack); err != nil {
-		err = errors.New(tr("pattern.notpack"))
+	if err := decodeUserPatternSet(out, &pack); err != nil {
+		err = fmt.Errorf("%s: %w", tr("pattern.notpack"), err)
 		fmt.Println(err)
 		return err
 	}
