@@ -2,6 +2,7 @@ package main
 
 import (
 	"bufio"
+	"encoding/json"
 	"io"
 	"os"
 	"strings"
@@ -64,6 +65,36 @@ func TestImportJSONLStillImportsObjectPayloadsAndDuplicates(t *testing.T) {
 	imported, dup, bad = importJSONL(l, jsonlScanner(line), "test")
 	if imported != 0 || dup != 1 || bad != 0 {
 		t.Fatalf("second importJSONL = (%d, %d, %d), want (0, 1, 0)", imported, dup, bad)
+	}
+}
+
+// captureBoth runs fn with stdout and stderr redirected to pipes and
+// returns what was written to each.
+func captureBoth(t *testing.T, fn func()) (stdout, stderr string) {
+	t.Helper()
+	oldOut, oldErr := os.Stdout, os.Stderr
+	rOut, wOut, err := os.Pipe()
+	if err != nil {
+		t.Fatal(err)
+	}
+	rErr, wErr, err := os.Pipe()
+	if err != nil {
+		t.Fatal(err)
+	}
+	os.Stdout, os.Stderr = wOut, wErr
+	fn()
+	os.Stdout, os.Stderr = oldOut, oldErr
+	wOut.Close()
+	wErr.Close()
+	outB, _ := io.ReadAll(rOut)
+	errB, _ := io.ReadAll(rErr)
+	return string(outB), string(errB)
+}
+
+func insertPayload(t *testing.T, l *ledger, ts int64, kind, payload string) {
+	t.Helper()
+	if _, err := l.db.Exec("INSERT INTO events (ts, kind, payload) VALUES (?, ?, ?)", ts, kind, payload); err != nil {
+		t.Fatalf("insert %s: %v", kind, err)
 	}
 }
 
@@ -146,6 +177,83 @@ func TestExportAllObjectPayloadsReportsNothing(t *testing.T) {
 	for _, ln := range lines {
 		if ln == "" {
 			t.Fatal("empty line in a clean export")
+		}
+	}
+}
+
+func TestStatsScansByOSCountsEveryScan(t *testing.T) {
+	l := testLedger(t)
+	payloads := []string{
+		`{"goos":"linux"}`, `{"goos":"windows"}`,
+		`[1,2]`, `null`, `"text"`, `{broken`, `{"other":1}`, `{"goos":123}`,
+	}
+	for i, p := range payloads {
+		insertPayload(t, l, int64(1000+i), "scan.started", p)
+	}
+
+	// Every scan counted exactly once; payloads without a string goos
+	// land in "(unknown)" — previously the NULL group scanned as a
+	// blank label with count 0, and the malformed row failed the SQL
+	// json_extract query so the whole breakdown went empty.
+	byOS := scansByOS(l)
+	want := map[string]int64{"linux": 1, "windows": 1, "(unknown)": 6}
+	if len(byOS) != len(want) {
+		t.Fatalf("scansByOS = %v, want %v", byOS, want)
+	}
+	for k, c := range want {
+		if byOS[k] != c {
+			t.Fatalf("scansByOS[%q] = %d, want %d (full: %v)", k, byOS[k], c, byOS)
+		}
+	}
+
+	defer func() { jsonOut = false }()
+	jsonOut = true
+	out, _ := captureBoth(t, func() { ledgerStats(l) })
+	var parsed struct {
+		ScansByOS map[string]int64 `json:"scans_by_os"`
+	}
+	if err := json.Unmarshal([]byte(out), &parsed); err != nil {
+		t.Fatalf("stats --json did not parse: %v\n%s", err, out)
+	}
+	if _, ok := parsed.ScansByOS[""]; ok {
+		t.Fatalf("scans_by_os has a bogus empty-string key: %v", parsed.ScansByOS)
+	}
+	if parsed.ScansByOS["(unknown)"] != 6 {
+		t.Fatalf("scans_by_os = %v, want (unknown)=6", parsed.ScansByOS)
+	}
+
+	jsonOut = false
+	out, _ = captureBoth(t, func() { ledgerStats(l) })
+	if !strings.Contains(out, "(unknown)") || !strings.Contains(out, "6 scan(s)") {
+		t.Fatalf("text stats does not show the unknown bucket:\n%s", out)
+	}
+	if !strings.Contains(out, "linux") || !strings.Contains(out, "windows") {
+		t.Fatalf("text stats lost known OS rows:\n%s", out)
+	}
+}
+
+func TestTailDisplaysNonObjectPayloadsRaw(t *testing.T) {
+	l := testLedger(t)
+	insertPayload(t, l, 1000, "test.good", `{"a":1}`)
+	insertPayload(t, l, 1001, "test.array", `[1,2]`)
+	insertPayload(t, l, 1002, "test.broken", `{broken`)
+	insertPayload(t, l, 1003, "test.str", `"hello"`)
+
+	// ledgerTail never interprets payloads — pin that the raw text,
+	// broken or not, stays visible in both output modes.
+	out, _ := captureBoth(t, func() { ledgerTail(l, "", 10) })
+	for _, want := range []string{`{"a":1}`, `[1,2]`, `{broken`, `"hello"`} {
+		if !strings.Contains(out, want) {
+			t.Errorf("text tail does not show %q:\n%s", want, out)
+		}
+	}
+
+	defer func() { jsonOut = false }()
+	jsonOut = true
+	out, _ = captureBoth(t, func() { ledgerTail(l, "", 10) })
+	for _, want := range []string{`"payload": "[1,2]"`, `"payload": "{broken"`} {
+		if !strings.Contains(out, want) {
+			t.Errorf("json tail does not carry %s:\n%s", want, out)
 		}
 	}
 }

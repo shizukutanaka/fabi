@@ -30,6 +30,11 @@ type findingRec struct {
 type scanWindow struct {
 	startTs  int64
 	findings []findingRec
+	// unreadable counts resource.found rows whose payload is not a
+	// JSON object (the import/export contract). They yield no finding,
+	// but consumers comparing windows (diff) report the count so a
+	// broken row is not mistaken for a vanished resource.
+	unreadable int
 }
 
 type recommendation struct {
@@ -72,9 +77,18 @@ func loadScanWindows(events []ledgerEvent) []scanWindow {
 		if e.kind != "resource.found" {
 			continue
 		}
+		if !exportablePayload(e.payload) {
+			// Same contract as import/export. The old error-only
+			// check also let a `null` payload through, where it
+			// became a phantom finding with empty kind and name.
+			if len(windows) > 0 {
+				windows[windowOf(e.ts, 0)].unreadable++
+			}
+			continue
+		}
 		var p map[string]any
 		if err := json.Unmarshal([]byte(e.payload), &p); err != nil {
-			continue
+			continue // unreachable: exportablePayload already parsed it
 		}
 		f := findingRec{
 			id:     e.id,

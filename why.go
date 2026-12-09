@@ -73,10 +73,8 @@ func runWhy(args []string) {
 			if !ok {
 				continue
 			}
-			var p map[string]any
-			json.Unmarshal([]byte(e.payload), &p)
 			ev = append(ev, map[string]any{
-				"id": id, "ts": e.ts, "kind": e.kind, "payload": p,
+				"id": id, "ts": e.ts, "kind": e.kind, "payload": payloadJSONValue(e.payload),
 			})
 		}
 		out, _ := json.MarshalIndent(map[string]any{
@@ -95,10 +93,8 @@ func runWhy(args []string) {
 			if !strings.Contains(strings.ToLower(e.payload), term) {
 				continue
 			}
-			var p map[string]any
-			json.Unmarshal([]byte(e.payload), &p)
 			ev = append(ev, map[string]any{
-				"id": e.id, "ts": e.ts, "kind": e.kind, "payload": p,
+				"id": e.id, "ts": e.ts, "kind": e.kind, "payload": payloadJSONValue(e.payload),
 			})
 			n++
 		}
@@ -126,11 +122,9 @@ func runWhy(args []string) {
 				if !ok {
 					continue
 				}
-				var p map[string]any
-				json.Unmarshal([]byte(e.payload), &p)
 				fmt.Printf("    #%d %s  %s  %s\n",
 					id, time.UnixMilli(e.ts).Format("01-02 15:04"),
-					e.kind, trunc(fmt.Sprint(p), 60))
+					e.kind, trunc(payloadDisplay(e.payload), 60))
 			}
 		}
 		fmt.Println()
@@ -149,16 +143,38 @@ func runWhy(args []string) {
 		if !strings.Contains(strings.ToLower(e.payload), term) {
 			continue
 		}
-		var p map[string]any
-		json.Unmarshal([]byte(e.payload), &p)
 		fmt.Printf("  #%d %s  %s  %s\n",
 			e.id, time.UnixMilli(e.ts).Format("01-02 15:04"),
-			e.kind, trunc(fmt.Sprint(p), 60))
+			e.kind, trunc(payloadDisplay(e.payload), 60))
 		n++
 	}
 	if n == 0 {
 		fmt.Println(tr("why.nothing"))
 	}
+}
+
+// payloadDisplay renders a payload for text output: the decoded map
+// for object payloads (the historical form), the raw text otherwise.
+// A non-object legacy payload used to print as an empty "map[]" —
+// hiding the very content these views exist to show.
+func payloadDisplay(payload string) string {
+	var p map[string]any
+	if json.Unmarshal([]byte(payload), &p) == nil && p != nil {
+		return fmt.Sprint(p)
+	}
+	return payload
+}
+
+// payloadJSONValue returns a payload as a JSON value for --json
+// output: the object itself when it is one, any other valid JSON
+// value as-is, and the raw text when the payload is not valid JSON.
+// Non-object payloads used to collapse to null, losing the content.
+func payloadJSONValue(payload string) any {
+	var v any
+	if json.Unmarshal([]byte(payload), &v) == nil {
+		return v
+	}
+	return payload
 }
 
 // whyAction — the command that closes the observe→recommend→act loop
