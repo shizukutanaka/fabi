@@ -2,6 +2,8 @@ package main
 
 import (
 	"bufio"
+	"io"
+	"os"
 	"strings"
 	"testing"
 )
@@ -62,6 +64,89 @@ func TestImportJSONLStillImportsObjectPayloadsAndDuplicates(t *testing.T) {
 	imported, dup, bad = importJSONL(l, jsonlScanner(line), "test")
 	if imported != 0 || dup != 1 || bad != 0 {
 		t.Fatalf("second importJSONL = (%d, %d, %d), want (0, 1, 0)", imported, dup, bad)
+	}
+}
+
+func captureExport(t *testing.T, l *ledger) (stdout, stderr string) {
+	t.Helper()
+	oldOut, oldErr := os.Stdout, os.Stderr
+	rOut, wOut, err := os.Pipe()
+	if err != nil {
+		t.Fatal(err)
+	}
+	rErr, wErr, err := os.Pipe()
+	if err != nil {
+		t.Fatal(err)
+	}
+	os.Stdout, os.Stderr = wOut, wErr
+	ledgerExport(l)
+	os.Stdout, os.Stderr = oldOut, oldErr
+	wOut.Close()
+	wErr.Close()
+	outB, _ := io.ReadAll(rOut)
+	errB, _ := io.ReadAll(rErr)
+	return string(outB), string(errB)
+}
+
+func TestExportSkipsNonObjectPayloadsAndReports(t *testing.T) {
+	l := testLedger(t)
+	rows := []struct {
+		ts      int64
+		kind    string
+		payload string
+	}{
+		{1000, "test.good", `{"a":1}`},
+		{1001, "test.invalid", `{broken`},
+		{1002, "test.array", `[1,2]`},
+		{1003, "test.null", `null`},
+		{1004, "test.empty", ``},
+	}
+	for _, r := range rows {
+		if _, err := l.db.Exec("INSERT INTO events (ts, kind, payload) VALUES (?, ?, ?)", r.ts, r.kind, r.payload); err != nil {
+			t.Fatalf("insert %s: %v", r.kind, err)
+		}
+	}
+	stdout, stderr := captureExport(t, l)
+	lines := strings.Split(strings.TrimRight(stdout, "\n"), "\n")
+	if len(lines) != 1 {
+		t.Fatalf("export lines = %d, want 1 (no empty lines): %q", len(lines), stdout)
+	}
+	if !strings.Contains(lines[0], `"kind":"test.good"`) || !strings.Contains(lines[0], `"payload":{"a":1}`) {
+		t.Fatalf("exported line = %q, want the test.good event", lines[0])
+	}
+	for _, kind := range []string{"test.invalid", "test.array", "test.null", "test.empty"} {
+		if !strings.Contains(stderr, "kind="+kind) {
+			t.Errorf("stderr does not report skipped %s:\n%s", kind, stderr)
+		}
+	}
+	if !strings.Contains(stderr, "exported 1 of 5 events (4 skipped)") {
+		t.Errorf("stderr lacks the incomplete-export summary:\n%s", stderr)
+	}
+	// What export writes must be fully re-importable: the loss is
+	// reported at export time, never discovered later as bad lines.
+	l2 := testLedger(t)
+	imported, dup, bad := importJSONL(l2, bufio.NewScanner(strings.NewReader(stdout)), "test")
+	if imported != 1 || dup != 0 || bad != 0 {
+		t.Fatalf("reimport of export = (%d, %d, %d), want (1, 0, 0)", imported, dup, bad)
+	}
+}
+
+func TestExportAllObjectPayloadsReportsNothing(t *testing.T) {
+	l := testLedger(t)
+	l.emit("test.one", map[string]any{"a": 1})
+	l.emit("test.two", map[string]any{"b": 2})
+	stdout, stderr := captureExport(t, l)
+	if stderr != "" {
+		t.Fatalf("stderr = %q, want empty for a clean export", stderr)
+	}
+	lines := strings.Split(strings.TrimRight(stdout, "\n"), "\n")
+	if len(lines) != 2 {
+		t.Fatalf("export lines = %d, want 2: %q", len(lines), stdout)
+	}
+	for _, ln := range lines {
+		if ln == "" {
+			t.Fatal("empty line in a clean export")
+		}
 	}
 }
 

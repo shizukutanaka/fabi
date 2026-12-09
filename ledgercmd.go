@@ -224,22 +224,61 @@ func ledgerTail(l *ledger, kind string, n int) {
 	}
 }
 
+// exportablePayload reports whether payload satisfies the contract
+// importJSONL enforces: a JSON object. Legacy rows written before that
+// guard existed can hold anything else (arrays, scalars, invalid JSON).
+// Embedding such a payload via json.RawMessage either fails the marshal
+// — which used to surface as a silently empty output line — or produces
+// a line import rejects, so the loss only appeared at re-import time.
+// Export decides per row instead and reports every skip.
+func exportablePayload(payload string) bool {
+	var obj map[string]json.RawMessage
+	return json.Unmarshal([]byte(payload), &obj) == nil && obj != nil
+}
+
 func ledgerExport(l *ledger) {
-	rows, err := l.db.Query("SELECT ts, kind, payload FROM events ORDER BY id")
+	rows, err := l.db.Query("SELECT id, ts, kind, payload FROM events ORDER BY id")
 	if err != nil {
 		fmt.Fprintln(os.Stderr, "fabi: export failed:", err)
 		return
 	}
 	defer rows.Close()
+	var total, exported, skipped int
 	for rows.Next() {
-		var ts int64
-		var k, payload string
-		rows.Scan(&ts, &k, &payload)
-		var p json.RawMessage = json.RawMessage(payload)
-		out, _ := json.Marshal(map[string]any{
-			"ts": ts, "kind": k, "payload": p,
+		total++
+		var e ledgerEvent
+		if err := rows.Scan(&e.id, &e.ts, &e.kind, &e.payload); err != nil {
+			skipped++
+			fmt.Fprintln(os.Stderr, "fabi: export: unreadable row skipped:", err)
+			continue
+		}
+		if !exportablePayload(e.payload) {
+			skipped++
+			fmt.Fprintf(os.Stderr,
+				"fabi: export: skipped event id=%d ts=%d kind=%s: payload is not a JSON object\n",
+				e.id, e.ts, e.kind)
+			continue
+		}
+		out, err := json.Marshal(map[string]any{
+			"ts": e.ts, "kind": e.kind, "payload": json.RawMessage(e.payload),
 		})
+		if err != nil {
+			skipped++
+			fmt.Fprintf(os.Stderr,
+				"fabi: export: skipped event id=%d ts=%d kind=%s: %v\n",
+				e.id, e.ts, e.kind, err)
+			continue
+		}
 		fmt.Println(string(out))
+		exported++
+	}
+	if err := rows.Err(); err != nil {
+		fmt.Fprintln(os.Stderr, "fabi: export failed:", err)
+	}
+	if skipped > 0 {
+		fmt.Fprintf(os.Stderr,
+			"fabi: export: incomplete: exported %d of %d events (%d skipped) — skipped events remain in the ledger but are missing from this export\n",
+			exported, total, skipped)
 	}
 }
 
