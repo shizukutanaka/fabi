@@ -31,6 +31,133 @@ func passIf(ok bool) string {
 	return "FAIL"
 }
 
+// --- payload reading for falsification counts ---
+//
+// The claims below count evidence in the ledger. They used to count in
+// SQL with json_extract, but one malformed-JSON payload on any row of
+// the queried kind makes the whole query error out — and with the Scan
+// error ignored, the count silently read as zero evidence (the same
+// failure the ledger stats view hit; see scansByOS). Counting happens
+// in Go instead: a row whose payload is not a JSON object cannot
+// satisfy a field predicate, but it is never invisible — every count
+// carries its unreadable rows so a claim can say what it could not
+// verify instead of reporting a poisoned zero.
+
+// payloadObject parses an event payload as a JSON object — the same
+// contract import and export enforce (exportablePayload).
+func payloadObject(e ledgerEvent) (map[string]any, bool) {
+	if !exportablePayload(e.payload) {
+		return nil, false
+	}
+	var p map[string]any
+	if err := json.Unmarshal([]byte(e.payload), &p); err != nil {
+		return nil, false
+	}
+	return p, true
+}
+
+// countSelfEvents counts events of kind whose payload satisfies pred,
+// plus how many rows of that kind could not be read as JSON objects.
+func countSelfEvents(l *ledger, kind string, pred func(map[string]any) bool) (matched, unreadable int64) {
+	for _, e := range l.events(kind) {
+		p, ok := payloadObject(e)
+		if !ok {
+			unreadable++
+			continue
+		}
+		if pred(p) {
+			matched++
+		}
+	}
+	return matched, unreadable
+}
+
+// okField mirrors the SQL predicate json_extract(payload,'$.ok')=1:
+// JSON true and the number 1 match; the string "1" does not.
+func okField(p map[string]any) bool {
+	switch v := p["ok"].(type) {
+	case bool:
+		return v
+	case float64:
+		return v == 1
+	}
+	return false
+}
+
+// unreadableNote renders the tail appended to a measured string when a
+// claim's evidence included rows it could not read.
+func unreadableNote(kind string, n int64) string {
+	if n == 0 {
+		return ""
+	}
+	return fmt.Sprintf(" (+%d unreadable %s payload(s))", n, kind)
+}
+
+// latestSweepTok finds the newest readable inference.measured
+// sweep-median sample and the newest readable GPU name. Unreadable
+// rows are skipped and counted, never allowed to poison the reading
+// the way a SQL json_extract error did (the GPU name silently fell
+// back to the default bandwidth). found is false when no readable
+// sweep-median sample carries a numeric tok_s.
+func latestSweepTok(l *ledger) (tok float64, gpuName string, unreadable int64, found bool) {
+	var bestTs int64 = -1
+	for _, e := range l.events("inference.measured") {
+		p, ok := payloadObject(e)
+		if !ok {
+			unreadable++
+			continue
+		}
+		if strOf(p, "op") != "sweep-median" {
+			continue
+		}
+		v, isNum := p["tok_s"].(float64)
+		if !isNum {
+			// A sweep-median row whose tok_s is not a number is
+			// evidence that cannot be read as a measurement.
+			unreadable++
+			continue
+		}
+		if e.ts >= bestTs {
+			bestTs, tok, found = e.ts, v, true
+		}
+	}
+	for _, e := range l.events("resource.found") {
+		p, ok := payloadObject(e)
+		if !ok || strOf(p, "kind") != "gpu" {
+			continue
+		}
+		gpuName = strOf(p, "name") // events are oldest-first; last wins
+	}
+	return tok, gpuName, unreadable, found
+}
+
+// denyByDefaultVerdict decides the L9 claim from the filesystem fact
+// (launcher present) and the readable install/uninstall evidence.
+// unreadable counts install/uninstall payloads that are not JSON
+// objects: while any exist, an authorization (or a later uninstall)
+// may be hiding in them, so a verdict that rests on their absence
+// degrades to UNVERIFIED instead of silently passing or failing.
+func denyByDefaultVerdict(installed bool, authed, lastInstall, lastUninstall, unreadable int64) (string, string) {
+	switch {
+	case installed && authed > 0:
+		return fmt.Sprintf("launcher exists, %d authorized install(s)", authed), "PASS"
+	case installed && unreadable > 0:
+		return "launcher exists, authorization unreadable in ledger", "UNVERIFIED"
+	case installed:
+		return "launcher exists, 0 authorized install(s)", "FAIL"
+	case authed > 0 && lastUninstall > lastInstall:
+		return "installed → uninstalled correctly (lifecycle verified)", "PASS"
+	case authed > 0 && unreadable > 0:
+		return "install recorded, file absent — uninstall may be unreadable", "UNVERIFIED"
+	case authed > 0:
+		return "install recorded, file absent — removed outside fabi", "UNVERIFIED"
+	case unreadable > 0:
+		return "no launcher installed; install history unreadable", "UNVERIFIED"
+	default:
+		return "no launcher installed", "PASS"
+	}
+}
+
 func runSelfTest() {
 	l := openLedger()
 	defer l.close()
@@ -119,11 +246,7 @@ func runSelfTest() {
 
 	// --- Claim: execution works (Phase 2, L15) ---
 	if l.db != nil {
-		var nExec int64
-		l.db.QueryRow(
-			`SELECT COUNT(*) FROM events
-			 WHERE kind='task.executed' AND json_extract(payload,'$.ok')=1`,
-		).Scan(&nExec)
+		nExec, unExec := countSelfEvents(l, "task.executed", okField)
 		var nMeas int64
 		l.db.QueryRow(
 			`SELECT COUNT(*) FROM events WHERE kind='inference.measured'`,
@@ -134,8 +257,14 @@ func runSelfTest() {
 		} else if nExec > 0 || nMeas > 0 {
 			status = "FAIL"
 		}
+		if nExec == 0 && unExec > 0 && nMeas > 0 {
+			// Executions may hide in the unreadable rows — "0 executed"
+			// is not established, so FAIL would be a false accusation.
+			status = "UNVERIFIED"
+		}
 		add("live model execution", "task.executed + inference.measured",
-			fmt.Sprintf("%d executed, %d measured", nExec, nMeas), status)
+			fmt.Sprintf("%d executed, %d measured%s", nExec, nMeas,
+				unreadableNote("task.executed", unExec)), status)
 	}
 
 	// --- Claim: resource control works (Socratic Q1) ---
@@ -232,12 +361,16 @@ func runSelfTest() {
 	// pipeline. Verifiable: task.executed events must carry a goal field
 	// proving they came from a chain, not a single prompt.
 	if l.db != nil {
-		var nGoal int64
-		l.db.QueryRow(
-			`SELECT COUNT(*) FROM events
-			 WHERE kind='task.executed'
-			 AND json_extract(payload,'$.goal') != ''`,
-		).Scan(&nGoal)
+		nGoal, unGoal := countSelfEvents(l, "task.executed", func(p map[string]any) bool {
+			g, present := p["goal"]
+			if !present || g == nil {
+				return false
+			}
+			if s, isStr := g.(string); isStr && s == "" {
+				return false
+			}
+			return true
+		})
 		status := "UNVERIFIED"
 		measured := "no goal chains executed"
 		if nGoal > 0 {
@@ -245,7 +378,7 @@ func runSelfTest() {
 			measured = fmt.Sprintf("%d goal-driven task(s) executed", nGoal)
 		}
 		add("goal engine (decompose→execute)", "task.executed w/ goal",
-			measured, status)
+			measured+unreadableNote("task.executed", unGoal), status)
 	}
 
 	// --- Claim: marketplace works (pattern add/install) —
@@ -305,18 +438,8 @@ func runSelfTest() {
 	// real systems run at ~25% efficiency, so measured must be below
 	// predicted, never above. Falsified if measured exceeds the ceiling.
 	if l.db != nil {
-		var tok float64
-		row := l.db.QueryRow(
-			`SELECT json_extract(payload,'$.tok_s') FROM events
-			 WHERE kind='inference.measured'
-			 AND json_extract(payload,'$.op')='sweep-median'
-			 ORDER BY ts DESC LIMIT 1`)
-		if err := row.Scan(&tok); err == nil && tok > 0 {
-			var gpuName string
-			l.db.QueryRow(
-				`SELECT json_extract(payload,'$.name') FROM events
-				 WHERE kind='resource.found' AND payload LIKE '%"kind":"gpu"%'
-				 ORDER BY ts DESC LIMIT 1`).Scan(&gpuName)
+		tok, gpuName, unTok, found := latestSweepTok(l)
+		if found && tok > 0 {
 			bw := bandwidthForGPU(gpuName)
 			// smallest model ≈ 0.5GB resident → predicted = bw/0.5
 			pred := bw / 0.5
@@ -325,11 +448,13 @@ func runSelfTest() {
 				pred, tok, ratio)
 			add("physics predicts honestly (route)",
 				"prediction is upper bound",
-				measured, passIf(tok <= pred))
+				measured+unreadableNote("inference.measured", unTok),
+				passIf(tok <= pred))
 		} else {
 			add("physics predicts honestly (route)",
 				"prediction is upper bound",
-				"no measured tok/s yet", "UNVERIFIED")
+				"no measured tok/s yet"+unreadableNote("inference.measured", unTok),
+				"UNVERIFIED")
 		}
 	}
 
@@ -593,12 +718,9 @@ func runSelfTest() {
 	// "watch periodically measures real inference" — verifiable:
 	// inference.measured events with op=watch-generate must exist.
 	if l.db != nil {
-		var n int64
-		l.db.QueryRow(
-			`SELECT COUNT(*) FROM events
-			 WHERE kind='inference.measured'
-			 AND json_extract(payload,'$.op')='watch-generate'`,
-		).Scan(&n)
+		n, unWatch := countSelfEvents(l, "inference.measured", func(p map[string]any) bool {
+			return strOf(p, "op") == "watch-generate"
+		})
 		status := "UNVERIFIED"
 		measured := "no watch heartbeats yet"
 		if n > 0 {
@@ -606,7 +728,8 @@ func runSelfTest() {
 			measured = fmt.Sprintf("%d watch heartbeats recorded", n)
 		}
 		add("watch heartbeat measures inference",
-			"inference.measured op=watch-generate", measured, status)
+			"inference.measured op=watch-generate",
+			measured+unreadableNote("inference.measured", unWatch), status)
 	}
 
 	// --- Claim: locally-emitted events are append-ordered —
@@ -707,44 +830,38 @@ func runSelfTest() {
 	{
 		_, err := os.Stat(startupCmdPath())
 		installed := err == nil
-		var authed int64
+		var authed, lastInstall, lastUninstall, unreadable int64
 		if l.db != nil {
-			l.db.QueryRow(
-				`SELECT COUNT(*) FROM events
-				 WHERE kind='install.action'
-				 AND json_extract(payload,'$.ok')=1`,
-			).Scan(&authed)
-		}
-		measured := "no launcher installed"
-		status := "UNVERIFIED"
-		if installed {
-			measured = fmt.Sprintf("launcher exists, %d authorized install(s)", authed)
-			status = passIf(authed > 0)
-		} else if authed > 0 {
-			// Launcher gone + install history → check an uninstall
-			// happened after the last install: absence is then correct,
-			// and the permission lifecycle is verified end-to-end.
-			var lastInstall, lastUninstall int64
-			l.db.QueryRow(
-				`SELECT COALESCE(MAX(ts),0) FROM events
-				 WHERE kind='install.action' AND json_extract(payload,'$.ok')=1`,
-			).Scan(&lastInstall)
-			l.db.QueryRow(
-				`SELECT COALESCE(MAX(ts),0) FROM events
-				 WHERE kind='uninstall.action' AND json_extract(payload,'$.ok')=1`,
-			).Scan(&lastUninstall)
-			if lastUninstall > lastInstall {
-				measured = "installed → uninstalled correctly (lifecycle verified)"
-				status = "PASS"
-			} else {
-				// Install recorded, no uninstall, yet file absent — it
-				// was removed outside fabi's control. L2: report the
-				// provenance gap, don't guess.
-				measured = "install recorded, file absent — removed outside fabi"
+			for _, e := range l.events("install.action") {
+				p, ok := payloadObject(e)
+				if !ok {
+					unreadable++
+					continue
+				}
+				if okField(p) {
+					authed++
+					if e.ts > lastInstall {
+						lastInstall = e.ts
+					}
+				}
 			}
-		} else {
-			status = "PASS" // nothing written, nothing authorized
+			for _, e := range l.events("uninstall.action") {
+				p, ok := payloadObject(e)
+				if !ok {
+					unreadable++
+					continue
+				}
+				if okField(p) && e.ts > lastUninstall {
+					lastUninstall = e.ts
+				}
+			}
 		}
+		// The verdict itself is a pure decision (denyByDefaultVerdict):
+		// an unreadable install/uninstall payload may hide the very
+		// authorization — or later uninstall — the claim rests on, so
+		// absence-based verdicts degrade to UNVERIFIED while any exist.
+		measured, status := denyByDefaultVerdict(
+			installed, authed, lastInstall, lastUninstall, unreadable)
 		add("deny-by-default (L9)", "no file without authorized install",
 			measured, status)
 	}
@@ -764,14 +881,12 @@ func runSelfTest() {
 		sc2 := bufio.NewScanner(strings.NewReader(body))
 		n2, dup2, _ := importJSONL(l, sc2, "selftest")
 		// The import itself must leave a provenance event.
-		var prov int64
-		l.db.QueryRow(
-			`SELECT COUNT(*) FROM events WHERE kind='ledger.imported'
-			 AND json_extract(payload,'$.source')='selftest'`,
-		).Scan(&prov)
+		prov, unProv := countSelfEvents(l, "ledger.imported", func(p map[string]any) bool {
+			return strOf(p, "source") == "selftest"
+		})
 		measured := fmt.Sprintf(
-			"inserted %d, re-import %d (dup %d), provenance %d",
-			n1, n2, dup2, prov)
+			"inserted %d, re-import %d (dup %d), provenance %d%s",
+			n1, n2, dup2, prov, unreadableNote("ledger.imported", unProv))
 		status := passIf(n1 == 1 && n2 == 0 && dup2 == 1 && prov >= 2)
 		add("estate import", "dedupe + provenance range",
 			measured, status)
