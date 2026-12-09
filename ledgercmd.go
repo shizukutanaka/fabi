@@ -7,6 +7,7 @@ import (
 	"os"
 	"path/filepath"
 	"runtime"
+	"sort"
 	"strconv"
 	"strings"
 	"time"
@@ -99,19 +100,7 @@ func ledgerStats(l *ledger) {
 				byKind[k] = c
 			}
 		}
-		byOS := map[string]int64{}
-		srows, err := l.db.Query(
-			`SELECT json_extract(payload,'$.goos'), COUNT(*) FROM events
-			 WHERE kind='scan.started' GROUP BY 1`)
-		if err == nil {
-			defer srows.Close()
-			for srows.Next() {
-				var g string
-				var c int64
-				srows.Scan(&g, &c)
-				byOS[g] = c
-			}
-		}
+		byOS := scansByOS(l)
 		out, _ := json.MarshalIndent(map[string]any{
 			"events": total, "first_ts": minTs, "last_ts": maxTs,
 			"by_kind": byKind, "scans_by_os": byOS,
@@ -152,27 +141,47 @@ func ledgerStats(l *ledger) {
 	// per OS so a merged estate still shows where each piece came from.
 	fmt.Println()
 	fmt.Println(tr("ledger.byos"))
-	srows, err := l.db.Query(
-		`SELECT json_extract(payload,'$.goos'), COUNT(*) FROM events
-		 WHERE kind='scan.started' GROUP BY 1`)
-	if err == nil {
-		defer srows.Close()
-		var total int64
-		for srows.Next() {
-			var g string
-			var c int64
-			srows.Scan(&g, &c)
-			tag := ""
-			if g == runtime.GOOS {
-				tag = " (this machine)"
-			}
-			fmt.Printf("  %-12s %d scan(s)%s\n", g, c, tag)
-			total += c
-		}
-		if total == 0 {
-			fmt.Println(tr("list.none"))
-		}
+	byOS := scansByOS(l)
+	oses := make([]string, 0, len(byOS))
+	for g := range byOS {
+		oses = append(oses, g)
 	}
+	sort.Strings(oses)
+	var osTotal int64
+	for _, g := range oses {
+		tag := ""
+		if g == runtime.GOOS {
+			tag = " (this machine)"
+		}
+		fmt.Printf("  %-12s %d scan(s)%s\n", g, byOS[g], tag)
+		osTotal += byOS[g]
+	}
+	if osTotal == 0 {
+		fmt.Println(tr("list.none"))
+	}
+}
+
+// scansByOS counts scan.started events per payload goos. The parse
+// happens in Go, not SQL json_extract, on purpose: one malformed-JSON
+// payload made the SQL query fail outright (the whole breakdown went
+// silently empty), and rows without a string goos — non-object legacy
+// payloads, a missing field — grouped under NULL, which scanned as a
+// blank label with count 0. Every scan is counted exactly once here;
+// a payload with no string goos lands in the "(unknown)" bucket so
+// the scan stays visible instead of being reported as zero.
+func scansByOS(l *ledger) map[string]int64 {
+	byOS := map[string]int64{}
+	for _, e := range l.events("scan.started") {
+		name := "(unknown)"
+		var p map[string]any
+		if json.Unmarshal([]byte(e.payload), &p) == nil {
+			if g, ok := p["goos"].(string); ok && g != "" {
+				name = g
+			}
+		}
+		byOS[name]++
+	}
+	return byOS
 }
 
 func ledgerTail(l *ledger, kind string, n int) {

@@ -3,6 +3,7 @@ package main
 import (
 	"encoding/json"
 	"fmt"
+	"os"
 	"strings"
 	"time"
 )
@@ -55,6 +56,10 @@ func runDiff(args []string) {
 		}
 	}
 
+	// resource.found rows with non-object payloads yield no finding;
+	// without this note their absence reads as "the resource is gone".
+	unreadable := prev.unreadable + latest.unreadable
+
 	// --json: estate delta as structured data — scripts consume the
 	// change detection without parsing the text layout.
 	if jsonOut {
@@ -69,14 +74,18 @@ func runDiff(args []string) {
 			}
 			return out
 		}
-		out, _ := json.MarshalIndent(map[string]any{
+		out := map[string]any{
 			"from_ts":    prev.startTs,
 			"to_ts":      latest.startTs,
 			"scans_back": back,
 			"appeared":   mk(added),
 			"gone":       mk(removed),
-		}, "", "  ")
-		fmt.Println(string(out))
+		}
+		if unreadable > 0 {
+			out["unreadable_findings"] = unreadable
+		}
+		b, _ := json.MarshalIndent(out, "", "  ")
+		fmt.Println(string(b))
 		return
 	}
 
@@ -85,6 +94,11 @@ func runDiff(args []string) {
 		time.UnixMilli(prev.startTs).Format("15:04"),
 		time.UnixMilli(latest.startTs).Format("15:04"), back))
 	fmt.Println("─────────────────────────────────────────────")
+	if unreadable > 0 {
+		fmt.Fprintf(os.Stderr,
+			"fabi: diff: %d resource.found event(s) in the compared scans have payloads that are not JSON objects and were excluded from this comparison\n",
+			unreadable)
+	}
 	if len(added) == 0 && len(removed) == 0 {
 		fmt.Println(tr("diff.none"))
 		return
