@@ -353,6 +353,58 @@ func probesVerdict(lastScan int64, seenCount, missing int, unreadable int64) (st
 	return measured, "FAIL"
 }
 
+// verifiedSavingsStats counts the doctor.recommendation rows that
+// flag a reclaim target and how many of those targets are absent
+// from the latest scan. A recommendation whose payload is not a JSON
+// object cannot be read for its target — it is counted unreadable,
+// never silently dropped from the flagged denominator (the inline
+// loop it replaces skipped unmarshal failures with a bare continue,
+// so a broken recommendation shrank "flagged" without a trace).
+func verifiedSavingsStats(l *ledger, latestKeys map[string]bool) (flagged, verified, unreadable int64) {
+	for _, e := range localEvents(l.events("doctor.recommendation"), l.importedRanges()) {
+		p, ok := payloadObject(e)
+		if !ok {
+			unreadable++
+			continue
+		}
+		t := strOf(p, "target")
+		if t == "" {
+			continue
+		}
+		flagged++
+		if !latestKeys[strings.ToLower(t)] {
+			verified++
+		}
+	}
+	return flagged, verified, unreadable
+}
+
+// verifiedSavingsVerdict decides the verified-savings claim. The
+// only falsification the count itself can prove is the invariant
+// breaking (verified > flagged) — that stays FAIL. Everything else
+// rests on absence: a flagged target is "gone" because it does not
+// appear in the latest scan. While a recommendation is unreadable
+// its target may be one that is still present, and while the latest
+// scan has unreadable findings a "verified absent" item may sit in
+// one of those rows — the same reason report claims no verified
+// savings in that state. Either gap degrades PASS to UNVERIFIED.
+func verifiedSavingsVerdict(flagged, verified, unreadableRecs, unreadableLatest int64) (string, string) {
+	notes := unreadableNote("doctor.recommendation", unreadableRecs) +
+		unreadableNote("resource.found", unreadableLatest)
+	if flagged == 0 {
+		return "no flagged targets" + notes, "UNVERIFIED"
+	}
+	measured := fmt.Sprintf("%d flagged, %d absent latest", flagged, verified) + notes
+	switch {
+	case verified > flagged:
+		return measured, "FAIL"
+	case unreadableRecs > 0 || unreadableLatest > 0:
+		return measured, "UNVERIFIED"
+	default:
+		return measured, "PASS"
+	}
+}
+
 func runSelfTest() {
 	l := openLedger()
 	defer l.close()
@@ -959,35 +1011,9 @@ func runSelfTest() {
 			// doctor.recommendation events flag reclaim targets; a
 			// "verified" one should not be in the latest scan. We check
 			// the report's own claim — verified absent items stay absent.
-			var flagged, verified int64
-			for _, e := range localEvents(l.events("doctor.recommendation"), l.importedRanges()) {
-				var p map[string]any
-				if json.Unmarshal([]byte(e.payload), &p) != nil {
-					continue
-				}
-				t := strOf(p, "target")
-				if t == "" {
-					continue
-				}
-				if strings.Contains(t, ":") || strings.Contains(t, " ") {
-					// composite targets — skip for this check
-				}
-				flagged++
-				if !latestKeys[strings.ToLower(t)] {
-					verified++
-				}
-			}
-			measured := "no flagged targets"
-			status := "UNVERIFIED"
-			if flagged > 0 {
-				measured = fmt.Sprintf("%d flagged, %d absent latest", flagged, verified)
-				if latest.unreadable > 0 {
-					// "absent" may mean "present but unreadable" for
-					// some rows — say so next to the count.
-					measured += unreadableNote("resource.found", int64(latest.unreadable))
-				}
-				status = passIf(verified <= flagged) // invariant
-			}
+			flagged, verified, unreadableRecs := verifiedSavingsStats(l, latestKeys)
+			measured, status := verifiedSavingsVerdict(
+				flagged, verified, unreadableRecs, int64(latest.unreadable))
 			add("verified savings actually gone",
 				"flagged items absent in latest scan", measured, status)
 		} else {
