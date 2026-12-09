@@ -121,7 +121,22 @@ func runDoctor() {
 	}
 
 	windows := loadScanWindows(events)
+	// Rows that could not be read yield no findings; without this note
+	// their absence reads as "the resource was never there" (and a
+	// latest scan of only broken rows reads as "no findings yet").
+	var totalUnreadable int
+	for _, w := range windows {
+		totalUnreadable += w.unreadable
+	}
+	noteUnreadable := func() {
+		if totalUnreadable > 0 && !jsonOut {
+			fmt.Fprintf(os.Stderr,
+				"fabi: doctor: %d resource.found event(s) have payloads that are not JSON objects and were excluded from this analysis\n",
+				totalUnreadable)
+		}
+	}
 	if len(windows) == 0 || len(windows[len(windows)-1].findings) == 0 {
+		noteUnreadable()
 		fmt.Println(tr("doctor.empty.findings"))
 		return
 	}
@@ -176,16 +191,21 @@ func runDoctor() {
 				"evidence_ids":  r.evidence,
 			})
 		}
-		out, _ := json.MarshalIndent(map[string]any{
+		outMap := map[string]any{
 			"recommendations": arr,
 			"emitted":         emitted,
 			"unchanged":       unchanged,
 			"reclaim_total":   reclaimTotal,
-		}, "", "  ")
+		}
+		if totalUnreadable > 0 {
+			outMap["unreadable_findings"] = totalUnreadable
+		}
+		out, _ := json.MarshalIndent(outMap, "", "  ")
 		fmt.Println(string(out))
 		return
 	}
 
+	noteUnreadable()
 	printDoctor(recs, len(events), len(windows), reclaimTotal, latest, emitted, unchanged)
 }
 

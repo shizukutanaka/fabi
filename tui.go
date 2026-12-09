@@ -123,6 +123,10 @@ func renderTUI(events []ledgerEvent, windows []scanWindow) {
 	}
 	b.WriteString(fmt.Sprintf(tr("status.line"), running, installed, services, hidden, models,
 		gpuUtil, gpuTemp, vramUsed/1024, vramTotal/1024) + stale + "\n")
+	if latest.unreadable > 0 {
+		b.WriteString(fmt.Sprintf("  ⚠ %d resource.found row(s) in the latest scan are unreadable (payloads are not JSON objects) — the counts above exclude them\n",
+			latest.unreadable))
+	}
 	// Watch-daemon liveness — a recent ui.state event means fabi watch is alive.
 	var watchTs int64
 	for i := len(events) - 1; i >= 0; i-- {

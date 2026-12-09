@@ -310,6 +310,7 @@ type scanAgg struct {
 	modelBytes         int64
 	models, services   int
 	running, installed int
+	unreadable         int
 }
 
 // runReport renders the statement. Numbers come only from the ledger;
@@ -326,8 +327,10 @@ func runReport() {
 	windows := loadScanWindows(events)
 
 	var aggs []scanAgg
+	var totalUnreadable int
 	for _, w := range windows {
-		agg := scanAgg{ts: w.startTs}
+		agg := scanAgg{ts: w.startTs, unreadable: w.unreadable}
+		totalUnreadable += w.unreadable
 		tools := map[string]bool{}
 		for _, f := range w.findings {
 			switch f.kind {
@@ -415,18 +418,33 @@ func runReport() {
 	}
 	var verifiedReclaim int64
 	var verifiedCount int
-	for target, r := range recLatest {
-		if r.class != "remove" && r.class != "idle" {
-			continue
-		}
-		key := strings.ToLower(target)
-		if !present[key] && !present["tool:"+key] {
-			verifiedCount++
-			verifiedReclaim += r.reclaim
+	// Absence in the latest scan is the proof — but a latest scan with
+	// unreadable rows proves nothing about the rows that could not be
+	// read: the flagged target itself may be one of them. While the
+	// latest scan is partially unreadable, verified savings are not
+	// claimed (the counts surface below as unreadable_findings).
+	if latest.unreadable == 0 {
+		for target, r := range recLatest {
+			if r.class != "remove" && r.class != "idle" {
+				continue
+			}
+			key := strings.ToLower(target)
+			if !present[key] && !present["tool:"+key] {
+				verifiedCount++
+				verifiedReclaim += r.reclaim
+			}
 		}
 	}
 
 	verified := first.modelBytes - latest.modelBytes
+	// The JSON field is named verified_reclaim: while the latest scan
+	// is partially unreadable the recorded drop is not a proven
+	// reclaim, so the field reports 0 (the text trend below still
+	// shows the raw drop, labelled not verified).
+	verifiedField := verified
+	if latest.unreadable > 0 {
+		verifiedField = 0
+	}
 	days := float64(latest.ts-first.ts) / 86400000.0
 
 	l.emit("report.viewed", map[string]any{
@@ -436,7 +454,7 @@ func runReport() {
 	// --json contract: same numbers, machine-readable. Scripts get the
 	// statement without parsing the text layout.
 	if jsonOut {
-		out, _ := json.MarshalIndent(map[string]any{
+		outMap := map[string]any{
 			"period_from":      first.ts,
 			"period_to":        latest.ts,
 			"scans":            len(aggs),
@@ -446,14 +464,24 @@ func runReport() {
 			"services":         latest.services,
 			"models":           latest.models,
 			"model_bytes":      latest.modelBytes,
-			"verified_reclaim": verified,
+			"verified_reclaim": verifiedField,
 			"recs_by_class":    recByClass,
 			"flagged_reclaim":  reclaimFlagged,
 			"verified_count":   verifiedCount,
 			"verified_savings": verifiedReclaim,
-		}, "", "  ")
+		}
+		if totalUnreadable > 0 {
+			outMap["unreadable_findings"] = totalUnreadable
+		}
+		out, _ := json.MarshalIndent(outMap, "", "  ")
 		fmt.Println(string(out))
 		return
+	}
+
+	if totalUnreadable > 0 {
+		fmt.Fprintf(os.Stderr,
+			"fabi: report: %d resource.found event(s) have payloads that are not JSON objects and were excluded from these numbers\n",
+			totalUnreadable)
 	}
 
 	fmt.Println()
@@ -474,7 +502,12 @@ func runReport() {
 
 	fmt.Println(trf("report.trend.hdr", len(aggs)))
 	delta := ""
-	if verified > 0 {
+	if verified > 0 && latest.unreadable > 0 {
+		// The drop may be rows that failed to parse, not bytes that
+		// left the disk — do not call it verified.
+		delta = fmt.Sprintf(" — %s less recorded, not verified (latest scan has %d unreadable row(s))",
+			formatBytes(verified), latest.unreadable)
+	} else if verified > 0 {
 		delta = fmt.Sprintf(" — %s reclaimed, verified", formatBytes(verified))
 	} else if verified < 0 {
 		delta = fmt.Sprintf(" — %s added", formatBytes(-verified))
@@ -548,6 +581,9 @@ func runReport() {
 	if verifiedCount > 0 {
 		fmt.Println(trf("estate.verified",
 			verifiedCount, formatBytes(verifiedReclaim)))
+	} else if latest.unreadable > 0 {
+		fmt.Printf("  verified: suspended — %d resource.found row(s) in the latest scan are unreadable, so absence there proves nothing\n",
+			latest.unreadable)
 	} else {
 		fmt.Println(tr("report.verified.none"))
 	}

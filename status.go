@@ -106,7 +106,7 @@ func runStatus() {
 	// same numbers, scriptable.
 	if jsonOut {
 		n, vram := loadedModels()
-		out, _ := json.MarshalIndent(map[string]any{
+		outMap := map[string]any{
 			"running": running, "installed_idle": installed,
 			"services": services, "hidden_services": hidden,
 			"models": models, "dead_wsl": deadWSL,
@@ -116,7 +116,11 @@ func runStatus() {
 			"loaded_models": n, "loaded_vram_bytes": vram,
 			"scan_age_s": age.Seconds(), "data_dir": dataDirForDisplay(),
 			"watch_age_min": watchAgeMin,
-		}, "", "  ")
+		}
+		if latest.unreadable > 0 {
+			outMap["unreadable_findings"] = latest.unreadable
+		}
+		out, _ := json.MarshalIndent(outMap, "", "  ")
 		fmt.Println(string(out))
 		return
 	}
@@ -126,6 +130,9 @@ func runStatus() {
 		gpuUtil, gpuTemp, vramUsed/1024, vramTotal/1024))
 	if deadWSL > 0 {
 		fmt.Printf(" | dead-wsl %d", deadWSL)
+	}
+	if latest.unreadable > 0 {
+		fmt.Printf(" | unreadable %d", latest.unreadable)
 	}
 	if lastToks > 0 {
 		fmt.Printf(" | %.0f tok/s %s", lastToks, lastModel)
