@@ -667,10 +667,16 @@ func serveDiff(conn net.Conn) {
 			})
 		}
 	}
-	writeJSON(conn, 200, map[string]any{
+	resp := map[string]any{
 		"from": prev.startTs, "to": latest.startTs,
 		"added": added, "removed": removed,
-	})
+	}
+	// Same contract as the CLI diff: rows that could not be read are
+	// not "removed" — report how many were excluded from the delta.
+	if u := prev.unreadable + latest.unreadable; u > 0 {
+		resp["unreadable_findings"] = u
+	}
+	writeJSON(conn, 200, resp)
 }
 
 // serveWhy: GET /why?target=X — evidence chain over API. Agents
@@ -767,6 +773,9 @@ func statusJSON() map[string]any {
 		"services": services, "models": models,
 		"scans": len(windows), "version": version, "gpu": gpuName,
 	}
+	if latest.unreadable > 0 {
+		resp["unreadable_findings"] = latest.unreadable
+	}
 	if n, vram := loadedModels(); n > 0 {
 		resp["loaded_models"] = n
 		resp["loaded_vram_bytes"] = vram
@@ -784,13 +793,18 @@ func findingsJSON() map[string]any {
 		return map[string]any{"error": "no scans yet"}
 	}
 	groups := map[string][]map[string]any{}
-	for _, f := range windows[len(windows)-1].findings {
+	latest := windows[len(windows)-1]
+	for _, f := range latest.findings {
 		groups[f.kind] = append(groups[f.kind], map[string]any{
 			"name": f.name, "detail": f.detail,
 			"size_bytes": f.size, "running": f.running,
 		})
 	}
-	return map[string]any{"groups": groups}
+	resp := map[string]any{"groups": groups}
+	if latest.unreadable > 0 {
+		resp["unreadable_findings"] = latest.unreadable
+	}
+	return resp
 }
 
 func modelsJSON() map[string]any {

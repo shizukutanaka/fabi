@@ -872,6 +872,9 @@ func runSelfTest() {
 			total := len(prev.findings) + len(latest.findings)
 			measured := fmt.Sprintf("+%d -%d of %d findings",
 				added, removed, total)
+			if u := prev.unreadable + latest.unreadable; u > 0 {
+				measured += unreadableNote("resource.found", int64(u))
+			}
 			add("diff delta correct", "added/removed = true delta",
 				measured, passIf(bad == 0 && added+removed >= 0))
 		} else {
@@ -978,6 +981,11 @@ func runSelfTest() {
 			status := "UNVERIFIED"
 			if flagged > 0 {
 				measured = fmt.Sprintf("%d flagged, %d absent latest", flagged, verified)
+				if latest.unreadable > 0 {
+					// "absent" may mean "present but unreadable" for
+					// some rows — say so next to the count.
+					measured += unreadableNote("resource.found", int64(latest.unreadable))
+				}
 				status = passIf(verified <= flagged) // invariant
 			}
 			add("verified savings actually gone",
