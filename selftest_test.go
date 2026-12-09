@@ -258,3 +258,59 @@ func TestDenyByDefaultVerdict(t *testing.T) {
 		}
 	}
 }
+
+// The verified-savings claim read its doctor.recommendation rows
+// with an inline loop that skipped unmarshal failures with a bare
+// continue: unreadable recommendations shrank the flagged
+// denominator without a trace, and with every row unreadable the
+// claim reported "no flagged targets". These tests pin the
+// counted-unreadable behavior, including the report-side gate: while
+// the latest scan has unreadable findings, absence is not proven
+// and the claim must not PASS.
+
+func TestVerifiedSavingsStatsCountsUnreadable(t *testing.T) {
+	l := testLedger(t)
+	insertPayload(t, l, 1, "doctor.recommendation", `{"target":"gone-model"}`)
+	insertPayload(t, l, 2, "doctor.recommendation", `{"target":"still-here"}`)
+	insertPayload(t, l, 3, "doctor.recommendation", `{broken`)
+	insertPayload(t, l, 4, "doctor.recommendation", `[1,2]`)
+	insertPayload(t, l, 5, "doctor.recommendation", `null`)
+	insertPayload(t, l, 6, "doctor.recommendation", `{"note":"no target"}`)
+	latestKeys := map[string]bool{"still-here": true}
+	flagged, verified, unreadable := verifiedSavingsStats(l, latestKeys)
+	if flagged != 2 || verified != 1 || unreadable != 3 {
+		t.Fatalf("verifiedSavingsStats = (%d, %d, %d), want (2, 1, 3)",
+			flagged, verified, unreadable)
+	}
+}
+
+func TestVerifiedSavingsVerdict(t *testing.T) {
+	cases := []struct {
+		name                 string
+		flagged, verified    int64
+		unreadableRecs       int64
+		unreadableLatest     int64
+		wantStatus           string
+		wantMeasuredContains string
+	}{
+		{"no flagged targets", 0, 0, 0, 0, "UNVERIFIED", "no flagged targets"},
+		{"no readable targets, recs unreadable", 0, 0, 2, 0, "UNVERIFIED", "unreadable doctor.recommendation"},
+		{"all absent", 2, 2, 0, 0, "PASS", "2 flagged, 2 absent latest"},
+		{"one still present", 2, 1, 0, 0, "PASS", "2 flagged, 1 absent latest"},
+		{"all absent but a rec is unreadable", 2, 2, 1, 0, "UNVERIFIED", "unreadable doctor.recommendation"},
+		{"all absent but latest scan unreadable", 2, 2, 0, 1, "UNVERIFIED", "unreadable resource.found"},
+		{"invariant broken", 1, 2, 0, 0, "FAIL", "1 flagged, 2 absent latest"},
+		{"invariant broken despite unreadable", 1, 2, 1, 1, "FAIL", "1 flagged, 2 absent latest"},
+	}
+	for _, c := range cases {
+		measured, status := verifiedSavingsVerdict(
+			c.flagged, c.verified, c.unreadableRecs, c.unreadableLatest)
+		if status != c.wantStatus {
+			t.Errorf("%s: status = %s, want %s", c.name, status, c.wantStatus)
+		}
+		if !strings.Contains(measured, c.wantMeasuredContains) {
+			t.Errorf("%s: measured = %q, want it to contain %q",
+				c.name, measured, c.wantMeasuredContains)
+		}
+	}
+}
