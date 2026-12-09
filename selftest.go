@@ -158,6 +158,201 @@ func denyByDefaultVerdict(installed bool, authed, lastInstall, lastUninstall, un
 	}
 }
 
+// explainabilityStats counts evidence-bearing recommendations and how
+// many fully resolve. A recommendation whose payload is not a JSON
+// object cannot be checked at all — it is counted unreadable, never
+// silently dropped from the claim's denominator (the inline loop it
+// replaces skipped unmarshal failures with a bare continue).
+func explainabilityStats(l *ledger) (withEv, resolved, unreadable int64) {
+	for _, e := range localEvents(l.events("doctor.recommendation"), l.importedRanges()) {
+		p, ok := payloadObject(e)
+		if !ok {
+			unreadable++
+			continue
+		}
+		a, ok := p["evidence_ids"].([]any)
+		if !ok || len(a) == 0 {
+			continue
+		}
+		withEv++
+		all := true
+		for _, v := range a {
+			f, _ := v.(float64)
+			var n int64
+			l.db.QueryRow("SELECT COUNT(*) FROM events WHERE id=?",
+				int64(f)).Scan(&n)
+			if n == 0 {
+				all = false
+			}
+		}
+		if all {
+			resolved++
+		}
+	}
+	return withEv, resolved, unreadable
+}
+
+// explainabilityVerdict decides the why claim. PASS asserts that no
+// evidence-bearing recommendation dangles — an absence claim: while
+// unreadable recommendations exist, one of them may be the dangling
+// one, so PASS degrades to UNVERIFIED. A readable dangling
+// recommendation is positive proof and stays FAIL.
+func explainabilityVerdict(withEv, resolved, unreadable int64) (string, string) {
+	if withEv == 0 {
+		return "no evidence-bearing recommendations" +
+			unreadableNote("doctor.recommendation", unreadable), "UNVERIFIED"
+	}
+	measured := fmt.Sprintf("%d/%d recs fully resolve", resolved, withEv) +
+		unreadableNote("doctor.recommendation", unreadable)
+	if resolved < withEv {
+		return measured, "FAIL"
+	}
+	if unreadable > 0 {
+		return measured, "UNVERIFIED"
+	}
+	return measured, "PASS"
+}
+
+// executedModelStats walks the evidence for the "executed models
+// exist" claim on both sides, counting rows that cannot be read as
+// JSON objects: unreadable task.executed rows (executions the claim
+// cannot judge) and unreadable resource.found rows (findings that
+// might legitimize an apparent ghost).
+func executedModelStats(l *ledger) (total, real int64, ghosts []string, unreadableExecuted, unreadableFound int64) {
+	found := map[string]bool{}
+	for _, e := range localEvents(l.events("resource.found"),
+		l.importedRanges()) {
+		p, ok := payloadObject(e)
+		if !ok {
+			unreadableFound++
+			continue
+		}
+		if strOf(p, "kind") == "model" {
+			found[strOf(p, "name")] = true
+		}
+	}
+	for _, e := range localEvents(l.events("task.executed"),
+		l.importedRanges()) {
+		p, ok := payloadObject(e)
+		if !ok {
+			unreadableExecuted++
+			continue
+		}
+		m := strOf(p, "model")
+		if m == "" {
+			continue
+		}
+		total++
+		// Real by proof: a successful execution IS existence.
+		// Real by discovery: engine-prefixed names come from the
+		// engine's own API. Real by finding: matches a found model.
+		if strOf(p, "ok") == "true" || p["ok"] == true {
+			real++
+			continue
+		}
+		if strings.HasPrefix(m, "lmstudio:") ||
+			strings.HasPrefix(m, "remote:") ||
+			strings.HasPrefix(m, "ollama:") {
+			real++
+			continue
+		}
+		isFound := found[m]
+		if !isFound {
+			for n := range found {
+				if strings.HasSuffix(n, "/"+m) {
+					isFound = true
+					break
+				}
+			}
+		}
+		if isFound {
+			real++
+		} else {
+			ghosts = append(ghosts, m)
+		}
+	}
+	return total, real, ghosts, unreadableExecuted, unreadableFound
+}
+
+// executedModelsVerdict decides the executed-models claim. PASS
+// asserts no ghost execution exists — an absence claim, so unreadable
+// task.executed rows degrade it to UNVERIFIED (a ghost may hide in
+// them). A ghost verdict rests on the model being absent from the
+// found set; unreadable resource.found rows may hold the finding that
+// legitimizes it, so FAIL degrades to UNVERIFIED while any exist.
+func executedModelsVerdict(total, real int64, ghosts []string, unreadableExecuted, unreadableFound int64) (string, string) {
+	notes := unreadableNote("task.executed", unreadableExecuted) +
+		unreadableNote("resource.found", unreadableFound)
+	if total == 0 {
+		return "no executions yet" + notes, "UNVERIFIED"
+	}
+	measured := fmt.Sprintf("%d/%d executed models real", real, total)
+	if len(ghosts) > 0 && len(ghosts) <= 3 {
+		measured += " ghost:" + strings.Join(ghosts, ",")
+	}
+	measured += notes
+	switch {
+	case real < total && unreadableFound > 0:
+		return measured, "UNVERIFIED"
+	case real < total:
+		return measured, "FAIL"
+	case unreadableExecuted > 0:
+		return measured, "UNVERIFIED"
+	default:
+		return measured, "PASS"
+	}
+}
+
+// probeCompletion reads probe.completed rows at or after lastScan and
+// returns the probe names seen plus how many rows could not be read
+// as a completion (payload not a JSON object, or no probe name) —
+// the inline loop it replaces dropped those rows silently, so a
+// probe whose completion row was unreadable read as "missing".
+func probeCompletion(l *ledger, lastScan int64) (seen map[string]bool, unreadable int64) {
+	seen = map[string]bool{}
+	rows, err := l.db.Query(
+		`SELECT payload FROM events
+		 WHERE kind='probe.completed' AND ts >= ?`, lastScan)
+	if err != nil {
+		return seen, 0
+	}
+	defer rows.Close()
+	for rows.Next() {
+		var p string
+		if err := rows.Scan(&p); err != nil {
+			unreadable++
+			continue
+		}
+		obj, ok := payloadObject(ledgerEvent{payload: p})
+		if !ok || strOf(obj, "probe") == "" {
+			unreadable++
+			continue
+		}
+		seen[strOf(obj, "probe")] = true
+	}
+	return seen, unreadable
+}
+
+// probesVerdict decides the all-6-probes claim. PASS is positive
+// evidence — all six names were seen — so unreadable rows cannot
+// overturn it (they are still reported). FAIL rests on a name being
+// absent; an unreadable completion row may be that probe's, so FAIL
+// degrades to UNVERIFIED while any exist.
+func probesVerdict(lastScan int64, seenCount, missing int, unreadable int64) (string, string) {
+	if lastScan == 0 {
+		return "no scan yet", "UNVERIFIED"
+	}
+	measured := fmt.Sprintf("%d/6 probes completed latest scan, %d missing",
+		seenCount, missing) + unreadableNote("probe.completed", unreadable)
+	if missing == 0 {
+		return measured, "PASS"
+	}
+	if unreadable > 0 {
+		return measured, "UNVERIFIED"
+	}
+	return measured, "FAIL"
+}
+
 func runSelfTest() {
 	l := openLedger()
 	defer l.close()
@@ -463,37 +658,8 @@ func runSelfTest() {
 	// Falsified if any recommendation's evidence_ids point to events
 	// that don't exist in the ledger.
 	if l.db != nil {
-		var withEv, resolved int64
-		for _, e := range localEvents(l.events("doctor.recommendation"), l.importedRanges()) {
-			var p map[string]any
-			if json.Unmarshal([]byte(e.payload), &p) != nil {
-				continue
-			}
-			a, ok := p["evidence_ids"].([]any)
-			if !ok || len(a) == 0 {
-				continue
-			}
-			withEv++
-			all := true
-			for _, v := range a {
-				f, _ := v.(float64)
-				var n int64
-				l.db.QueryRow("SELECT COUNT(*) FROM events WHERE id=?",
-					int64(f)).Scan(&n)
-				if n == 0 {
-					all = false
-				}
-			}
-			if all {
-				resolved++
-			}
-		}
-		measured := "no evidence-bearing recommendations"
-		status := "UNVERIFIED"
-		if withEv > 0 {
-			measured = fmt.Sprintf("%d/%d recs fully resolve", resolved, withEv)
-			status = passIf(resolved == withEv)
-		}
+		withEv, resolved, unreadable := explainabilityStats(l)
+		measured, status := explainabilityVerdict(withEv, resolved, unreadable)
 		add("explainability resolves (why)", "evidence_ids point to real events",
 			measured, status)
 	}
@@ -926,65 +1092,8 @@ func runSelfTest() {
 	// model is either engine-prefixed (lmstudio:/remote) or matches a
 	// resource.found model name (allowing the "library/" suffix form).
 	if l.db != nil {
-		found := map[string]bool{}
-		for _, e := range localEvents(l.events("resource.found"),
-			l.importedRanges()) {
-			var p map[string]any
-			if json.Unmarshal([]byte(e.payload), &p) == nil &&
-				strOf(p, "kind") == "model" {
-				found[strOf(p, "name")] = true
-			}
-		}
-		var total, real int64
-		var ghosts []string
-		for _, e := range localEvents(l.events("task.executed"),
-			l.importedRanges()) {
-			var p map[string]any
-			if json.Unmarshal([]byte(e.payload), &p) != nil {
-				continue
-			}
-			m := strOf(p, "model")
-			if m == "" {
-				continue
-			}
-			total++
-			// Real by proof: a successful execution IS existence.
-			// Real by discovery: engine-prefixed names come from the
-			// engine's own API. Real by finding: matches a found model.
-			if strOf(p, "ok") == "true" || p["ok"] == true {
-				real++
-				continue
-			}
-			if strings.HasPrefix(m, "lmstudio:") ||
-				strings.HasPrefix(m, "remote:") ||
-				strings.HasPrefix(m, "ollama:") {
-				real++
-				continue
-			}
-			ok := found[m]
-			if !ok {
-				for n := range found {
-					if strings.HasSuffix(n, "/"+m) {
-						ok = true
-						break
-					}
-				}
-			}
-			if ok {
-				real++
-			} else {
-				ghosts = append(ghosts, m)
-			}
-		}
-		measured := "no executions yet"
-		status := "UNVERIFIED"
-		if total > 0 {
-			measured = fmt.Sprintf("%d/%d executed models real", real, total)
-			if len(ghosts) > 0 && len(ghosts) <= 3 {
-				measured += " ghost:" + strings.Join(ghosts, ",")
-			}
-			status = passIf(real == total)
-		}
+		total, real, ghosts, unExecuted, unFound := executedModelStats(l)
+		measured, status := executedModelsVerdict(total, real, ghosts, unExecuted, unFound)
 		add("executed models exist", "no hallucinated models",
 			measured, status)
 	}
@@ -1001,34 +1110,14 @@ func runSelfTest() {
 		l.db.QueryRow(
 			"SELECT COALESCE(MAX(ts),0) FROM events WHERE kind='scan.started'",
 		).Scan(&lastScan)
-		seen := map[string]bool{}
-		rows, err := l.db.Query(
-			`SELECT payload FROM events
-			 WHERE kind='probe.completed' AND ts >= ?`, lastScan)
-		if err == nil {
-			for rows.Next() {
-				var p string
-				rows.Scan(&p)
-				var m map[string]any
-				if json.Unmarshal([]byte(p), &m) == nil {
-					seen[strOf(m, "probe")] = true
-				}
-			}
-			rows.Close()
-		}
+		seen, unreadable := probeCompletion(l, lastScan)
 		missing := 0
 		for w := range want {
 			if !seen[w] {
 				missing++
 			}
 		}
-		measured := "no scan yet"
-		status := "UNVERIFIED"
-		if lastScan > 0 {
-			measured = fmt.Sprintf("%d/6 probes completed latest scan, %d missing",
-				len(seen), missing)
-			status = passIf(missing == 0)
-		}
+		measured, status := probesVerdict(lastScan, len(seen), missing, unreadable)
 		add("all 6 probes complete", "no silent probe loss",
 			measured, status)
 	}
