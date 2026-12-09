@@ -300,7 +300,12 @@ func importJSONL(l *ledger, sc *bufio.Scanner, source string) (imported, dup, ba
 			Kind    string          `json:"kind"`
 			Payload json.RawMessage `json:"payload"`
 		}
-		if err := json.Unmarshal([]byte(line), &e); err != nil || e.Kind == "" || e.Ts == 0 {
+		if err := json.Unmarshal([]byte(line), &e); err != nil || e.Kind == "" || e.Ts <= 0 {
+			bad++
+			continue
+		}
+		var payloadObj map[string]json.RawMessage
+		if err := json.Unmarshal(e.Payload, &payloadObj); err != nil || payloadObj == nil {
 			bad++
 			continue
 		}
@@ -312,6 +317,9 @@ func importJSONL(l *ledger, sc *bufio.Scanner, source string) (imported, dup, ba
 		if _, err := ins.Exec(e.Ts, e.Kind, p); err == nil {
 			imported++
 		}
+	}
+	if err := sc.Err(); err != nil {
+		bad++
 	}
 	l.emit("ledger.imported", map[string]any{
 		"source": source, "imported": imported,
