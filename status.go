@@ -17,16 +17,42 @@ import (
 func latestGPUSample(events []ledgerEvent) (util, tempC, vramUsedMiB, vramTotalMiB float64) {
 	for i := len(events) - 1; i >= 0; i-- {
 		e := events[i]
-		if e.kind == "measurement.sampled" && strings.Contains(e.payload, "gpu_util") {
-			var p map[string]any
-			if err := json.Unmarshal([]byte(e.payload), &p); err == nil {
-				return numOf(p, "gpu_util"), numOf(p, "gpu_temp_c"),
-					numOf(p, "vram_used_mib"), numOf(p, "vram_total_mib")
-			}
-			break
+		if e.kind != "measurement.sampled" || !strings.Contains(e.payload, "gpu_util") {
+			continue
 		}
+		p, ok := payloadObject(e)
+		if !ok {
+			continue
+		}
+		if _, isNum := p["gpu_util"].(float64); !isNum {
+			continue
+		}
+		return numOf(p, "gpu_util"), numOf(p, "gpu_temp_c"),
+			numOf(p, "vram_used_mib"), numOf(p, "vram_total_mib")
 	}
 	return 0, 0, 0, 0
+}
+
+// latestInference returns the newest readable inference.measured
+// sample (tok/s and model). Rows that are not JSON objects or whose
+// tok_s is not a positive number are skipped — a malformed newest row
+// must not hide older measurements. Shared by `fabi status` and
+// `fabi tui` so both read the same truth.
+func latestInference(events []ledgerEvent) (tok float64, model string) {
+	for i := len(events) - 1; i >= 0; i-- {
+		e := events[i]
+		if e.kind != "inference.measured" {
+			continue
+		}
+		p, ok := payloadObject(e)
+		if !ok {
+			continue
+		}
+		if v := numOf(p, "tok_s"); v > 0 {
+			return v, strOf(p, "model")
+		}
+	}
+	return 0, ""
 }
 
 func runStatus() {
@@ -68,21 +94,7 @@ func runStatus() {
 	gpuUtil, gpuTemp, vramUsed, vramTotal = latestGPUSample(events)
 
 	// Latest measured inference (the heartbeat of execution).
-	var lastToks float64
-	var lastModel string
-	for i := len(events) - 1; i >= 0; i-- {
-		e := events[i]
-		if e.kind == "inference.measured" {
-			var p map[string]any
-			if err := json.Unmarshal([]byte(e.payload), &p); err == nil {
-				if v := numOf(p, "tok_s"); v > 0 {
-					lastToks = v
-					lastModel = strOf(p, "model")
-				}
-			}
-			break
-		}
-	}
+	lastToks, lastModel := latestInference(events)
 
 	age := time.Since(time.UnixMilli(latest.startTs))
 	stale := ""
