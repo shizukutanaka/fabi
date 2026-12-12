@@ -92,30 +92,8 @@ func renderTUI(events []ledgerEvent, windows []scanWindow) {
 			gpuName = f.name
 		}
 	}
-	for i := len(events) - 1; i >= 0; i-- {
-		e := events[i]
-		if e.kind == "measurement.sampled" && strings.Contains(e.payload, "gpu_util") {
-			var p map[string]any
-			if json.Unmarshal([]byte(e.payload), &p) == nil {
-				gpuUtil = numOf(p, "gpu_util")
-				gpuTemp = numOf(p, "gpu_temp_c")
-				vramUsed = numOf(p, "vram_used_mib")
-				vramTotal = numOf(p, "vram_total_mib")
-			}
-			break
-		}
-	}
-	for i := len(events) - 1; i >= 0; i-- {
-		if events[i].kind == "inference.measured" {
-			var p map[string]any
-			if json.Unmarshal([]byte(events[i].payload), &p) == nil {
-				if v := numOf(p, "tok_s"); v > 0 {
-					lastToks, lastModel = v, strOf(p, "model")
-				}
-			}
-			break
-		}
-	}
+	gpuUtil, gpuTemp, vramUsed, vramTotal = latestGPUSample(events)
+	lastToks, lastModel = latestInference(events)
 
 	stale := ""
 	if age := time.Since(time.UnixMilli(latest.startTs)); age > 24*time.Hour {
