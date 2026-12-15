@@ -486,6 +486,35 @@ func loadedModels() (int, int64) {
 	return len(ps.Models), vram
 }
 
+// usageEvidence reads local usage events by the same JSON-object contract
+// as import/export. Rows that cannot be read are counted rather than
+// silently treated as absence of use.
+func usageEvidence(l *ledger) (map[string]int64, int) {
+	lastUse := map[string]int64{}
+	unreadable := 0
+	for _, e := range localEvents(l.allEvents(), l.importedRanges()) {
+		if e.kind != "task.executed" && e.kind != "inference.measured" {
+			continue
+		}
+		p, ok := payloadObject(e)
+		if !ok {
+			unreadable++
+			continue
+		}
+		if m := strOf(p, "model"); m != "" && e.ts > lastUse[m] {
+			lastUse[m] = e.ts
+		}
+	}
+	return lastUse, unreadable
+}
+
+func autoSkipReason(unreadableUsage int) string {
+	if unreadableUsage > 0 {
+		return "usage evidence unreadable"
+	}
+	return "all loaded models in use"
+}
+
 // runAuto is the Automation Engine seed: apply only the safe
 // recommendations (idle unload) — user-triggered, never autonomous,
 // only non-destructive actions. Observation → diagnosis → automate.
@@ -517,24 +546,13 @@ func runAuto() {
 		l.emit("auto.skipped", map[string]any{"reason": "no models loaded"})
 		return
 	}
-	lastUse := map[string]int64{}
-	for _, e := range localEvents(l.allEvents(), l.importedRanges()) {
-		if e.kind != "task.executed" && e.kind != "inference.measured" {
-			continue
-		}
-		var p map[string]any
-		if json.Unmarshal([]byte(e.payload), &p) == nil {
-			if m := strOf(p, "model"); m != "" && e.ts > lastUse[m] {
-				lastUse[m] = e.ts
-			}
-		}
-	}
+	lastUse, unreadableUsage := usageEvidence(l)
 	cutoff := time.Now().Add(-15 * time.Minute).UnixMilli()
 	var acted int
 	var freed int64
 	var kept, unloaded []string
 	for _, m := range ps.Models {
-		if lastUse[m.Name] > cutoff {
+		if unreadableUsage > 0 || lastUse[m.Name] > cutoff {
 			if !jsonOut {
 				fmt.Println(trf("auto.keep", m.Name))
 			}
@@ -553,20 +571,27 @@ func runAuto() {
 		freed += m.SizeVRAM
 		acted++
 	}
+	if unreadableUsage > 0 && !jsonOut {
+		fmt.Printf("  note: %d unreadable usage row(s) — idleness cannot be proven; keeping all loaded models\n", unreadableUsage)
+	}
 	if jsonOut {
-		out, _ := json.MarshalIndent(map[string]any{
+		outMap := map[string]any{
 			"ok": true, "unloaded": unloaded, "kept": kept,
 			"freed_gb": float64(freed) / 1e9, "acted": acted,
-		}, "", "  ")
+		}
+		if unreadableUsage > 0 {
+			outMap["unreadable_usage_rows"] = unreadableUsage
+		}
+		out, _ := json.MarshalIndent(outMap, "", "  ")
 		fmt.Println(string(out))
 		if acted == 0 {
-			l.emit("auto.skipped", map[string]any{"reason": "all loaded models in use"})
+			l.emit("auto.skipped", map[string]any{"reason": autoSkipReason(unreadableUsage)})
 		}
 		return
 	}
 	if acted == 0 {
 		fmt.Println(tr("auto.inuse"))
-		l.emit("auto.skipped", map[string]any{"reason": "all loaded models in use"})
+		l.emit("auto.skipped", map[string]any{"reason": autoSkipReason(unreadableUsage)})
 	} else {
 		fmt.Println(trf("auto.summary", acted))
 	}
