@@ -3,6 +3,7 @@ package main
 import (
 	"encoding/json"
 	"fmt"
+	"os"
 	"strings"
 	"time"
 )
@@ -210,6 +211,7 @@ func runGoalTask(l *ledger, goal string, tasks []string) {
 	var prev string
 	var executed int
 	var skipped []string
+	unreadableNotePrinted := false
 	for _, tn := range tasks {
 		p, ok := prompts[tn]
 		if !ok {
@@ -219,7 +221,13 @@ func runGoalTask(l *ledger, goal string, tasks []string) {
 		if prev != "" {
 			p += "\n\nContext from previous step:\n" + trunc(prev, 600)
 		}
-		model := modelForTask(taskProfiles[tn])
+		model, unreadableInference := modelForTaskWithEvidence(taskProfiles[tn])
+		if unreadableInference > 0 && !unreadableNotePrinted {
+			fmt.Fprintf(os.Stderr,
+				"fabi: goal: %d inference.measured event(s) have payloads that are not JSON objects and were excluded from measured tok/s scheduling\n",
+				unreadableInference)
+			unreadableNotePrinted = true
+		}
 		fmt.Printf("── step %d: %s → %s ──\n", executed+1, tn, model)
 		r, toks, wall, err := execPrompt(model, p)
 		if err != nil {
@@ -228,11 +236,15 @@ func runGoalTask(l *ledger, goal string, tasks []string) {
 		}
 		fmt.Println(trf("goal.step.result", toks, wall.Seconds(),
 			trunc(strings.TrimSpace(r.Response), 200)))
-		l.emit("task.executed", map[string]any{
+		payload := map[string]any{
 			"ok": true, "model": model, "task": tn, "goal": goal,
 			"step": executed + 1, "eval_count": r.EvalCount,
 			"tok_s": toks, "wall_s": wall.Seconds(),
-		})
+		}
+		if unreadableInference > 0 {
+			payload["unreadable_inference_rows"] = unreadableInference
+		}
+		l.emit("task.executed", payload)
 		executed++
 		prev = r.Response
 	}
@@ -264,17 +276,22 @@ func runGoalTask(l *ledger, goal string, tasks []string) {
 // throughput can meet the task's latency target; if nothing meets it,
 // take the fastest available. Measured tok/s beats physics.
 func modelForTask(tp taskProfile) string {
+	model, _ := modelForTaskWithEvidence(tp)
+	return model
+}
+
+func modelForTaskWithEvidence(tp taskProfile) (string, int) {
 	st, body, err := rawHTTP(ollamaBase, "GET", "/api/tags", "", 3*time.Second)
 	if err != nil || st != 200 {
-		return ""
+		return "", 0
 	}
 	var t ollamaTags
 	if err := json.Unmarshal(body, &t); err != nil || len(t.Models) == 0 {
-		return ""
+		return "", 0
 	}
 	l := openLedger()
 	defer l.close()
-	measured := measuredTokS(l)
+	measured, unreadable := measuredTokSWithUnreadable(l)
 	bw := gpuBandwidth(l)
 
 	var best, fastest string
@@ -295,9 +312,9 @@ func modelForTask(tp taskProfile) string {
 		}
 	}
 	if best != "" {
-		return best
+		return best, unreadable
 	}
-	return fastest // nothing meets target — minimize damage
+	return fastest, unreadable // nothing meets target — minimize damage
 }
 
 // gpuBandwidth returns measured GPU memory bandwidth from ledger
@@ -318,11 +335,18 @@ func gpuBandwidth(l *ledger) float64 {
 
 // measuredTokS collects median tok/s per model from inference.measured.
 func measuredTokS(l *ledger) map[string]float64 {
+	out, _ := measuredTokSWithUnreadable(l)
+	return out
+}
+
+func measuredTokSWithUnreadable(l *ledger) (map[string]float64, int) {
 	out := map[string]float64{}
 	var xs = map[string][]float64{}
+	unreadable := 0
 	for _, e := range localEvents(l.events("inference.measured"), l.importedRanges()) {
-		var p map[string]any
-		if err := json.Unmarshal([]byte(e.payload), &p); err != nil {
+		p, ok := payloadObject(e)
+		if !ok {
+			unreadable++
 			continue
 		}
 		if v, ok := p["tok_s"].(float64); ok && v > 0 {
@@ -332,7 +356,7 @@ func measuredTokS(l *ledger) map[string]float64 {
 	for m, vals := range xs {
 		out[m] = median(vals)
 	}
-	return out
+	return out, unreadable
 }
 
 // bestLocalModel picks the smallest model on ollama.
