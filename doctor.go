@@ -142,7 +142,14 @@ func runDoctor() {
 	}
 	latest := windows[len(windows)-1]
 
-	recs := computeRecommendations(events, windows, latest)
+	recs, unreadableUsage := computeRecommendationsWithUsage(events, windows, latest)
+	noteUnreadableUsage := func() {
+		if unreadableUsage > 0 && !jsonOut {
+			fmt.Fprintf(os.Stderr,
+				"fabi: doctor: %d task.executed/inference.measured event(s) have payloads that are not JSON objects and were excluded from usage evidence; absence-based idle/never-invoked recommendations are suspended\n",
+				unreadableUsage)
+		}
+	}
 
 	// --- Emit recommendations back to the ledger ---
 	// Dedupe: don't re-emit a recommendation identical to the latest open one.
@@ -200,12 +207,16 @@ func runDoctor() {
 		if totalUnreadable > 0 {
 			outMap["unreadable_findings"] = totalUnreadable
 		}
+		if unreadableUsage > 0 {
+			outMap["unreadable_usage_rows"] = unreadableUsage
+		}
 		out, _ := json.MarshalIndent(outMap, "", "  ")
 		fmt.Println(string(out))
 		return
 	}
 
 	noteUnreadable()
+	noteUnreadableUsage()
 	printDoctor(recs, len(events), len(windows), reclaimTotal, latest, emitted, unchanged)
 }
 
@@ -325,11 +336,47 @@ func printDoctor(recs []recommendation, nEvents, nScans int, reclaim int64, late
 	fmt.Println(tr("doctor.hint.auto"))
 }
 
+type usageEvidenceSummary struct {
+	lastUse    map[string]int64
+	usedModels map[string]bool
+	unreadable int
+}
+
+func usageEvidenceFromEvents(events []ledgerEvent) usageEvidenceSummary {
+	out := usageEvidenceSummary{
+		lastUse:    map[string]int64{},
+		usedModels: map[string]bool{},
+	}
+	for _, e := range events {
+		if e.kind != "task.executed" && e.kind != "inference.measured" {
+			continue
+		}
+		p, ok := payloadObject(e)
+		if !ok {
+			out.unreadable++
+			continue
+		}
+		if m := strOf(p, "model"); m != "" {
+			out.usedModels[m] = true
+			if e.ts > out.lastUse[m] {
+				out.lastUse[m] = e.ts
+			}
+		}
+	}
+	return out
+}
+
 // computeRecommendations runs the 8 evidence rules over scan history
 // and returns the recommendations — shared by `fabi doctor` (prints + emits)
 // and `fabi tui` (renders). No evidence → no recommendation (SPEC #78).
 func computeRecommendations(events []ledgerEvent, windows []scanWindow, latest scanWindow) []recommendation {
+	recs, _ := computeRecommendationsWithUsage(events, windows, latest)
+	return recs
+}
+
+func computeRecommendationsWithUsage(events []ledgerEvent, windows []scanWindow, latest scanWindow) ([]recommendation, int) {
 	var recs []recommendation
+	usage := usageEvidenceFromEvents(events)
 
 	// --- Rule 1: duplicate models in latest scan ---
 	dupGroups := map[string][]findingRec{}
@@ -584,19 +631,7 @@ func computeRecommendations(events []ledgerEvent, windows []scanWindow, latest s
 	// /api/ps knows what's resident; the ledger knows when it was last
 	// used. A model loaded but unused for a while is reclaimable VRAM —
 	// fabi can actually free it (unload), making this an actionable rec.
-	lastUse := map[string]int64{}
-	for _, e := range events {
-		if e.kind != "task.executed" && e.kind != "inference.measured" {
-			continue
-		}
-		var p map[string]any
-		if err := json.Unmarshal([]byte(e.payload), &p); err != nil {
-			continue
-		}
-		if m := strOf(p, "model"); m != "" && e.ts > lastUse[m] {
-			lastUse[m] = e.ts
-		}
-	}
+	lastUse := usage.lastUse
 	st, psBody, err := rawHTTP(ollamaBase, "GET", "/api/ps", "", 3*time.Second)
 	if err == nil && st == 200 {
 		var ps struct {
@@ -610,6 +645,9 @@ func computeRecommendations(events []ledgerEvent, windows []scanWindow, latest s
 			for _, m := range ps.Models {
 				if lastUse[m.Name] > cutoff {
 					continue // recently used — leave it warm
+				}
+				if usage.unreadable > 0 {
+					continue
 				}
 				recs = append(recs, recommendation{
 					class:  "idle",
@@ -626,18 +664,7 @@ func computeRecommendations(events []ledgerEvent, windows []scanWindow, latest s
 	// The estate's biggest waste is model files that were never used.
 	// "Never invoked through a fabi-tracked path" — honest framing;
 	// the model may predate fabi. Recommendation is manual review (L9).
-	var usedModels = map[string]bool{}
-	for _, e := range events {
-		if e.kind != "task.executed" && e.kind != "inference.measured" {
-			continue
-		}
-		var p map[string]any
-		if json.Unmarshal([]byte(e.payload), &p) == nil {
-			if m := strOf(p, "model"); m != "" {
-				usedModels[m] = true
-			}
-		}
-	}
+	usedModels := usage.usedModels
 	// Installed models come from ollama /api/tags — those that never
 	// appear in task/inference events are reclaim candidates.
 	st, tagsBody, err := rawHTTP(ollamaBase, "GET", "/api/tags", "", 3*time.Second)
@@ -647,6 +674,9 @@ func computeRecommendations(events []ledgerEvent, windows []scanWindow, latest s
 			for _, m := range t.Models {
 				if usedModels[m.Name] || len(usedModels) == 0 {
 					continue // used, or fabi has no usage data yet
+				}
+				if usage.unreadable > 0 {
+					continue
 				}
 				recs = append(recs, recommendation{
 					class:  "idle",
@@ -658,5 +688,5 @@ func computeRecommendations(events []ledgerEvent, windows []scanWindow, latest s
 			}
 		}
 	}
-	return recs
+	return recs, usage.unreadable
 }

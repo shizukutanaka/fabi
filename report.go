@@ -313,6 +313,45 @@ type scanAgg struct {
 	unreadable         int
 }
 
+type inferenceStat struct {
+	n           int
+	sum, mn, mx float64
+}
+
+func inferenceTokStats(events []ledgerEvent) (map[string]*inferenceStat, []string, int) {
+	stats := map[string]*inferenceStat{}
+	var order []string
+	unreadable := 0
+	for _, e := range events {
+		if e.kind != "inference.measured" {
+			continue
+		}
+		p, ok := payloadObject(e)
+		if !ok {
+			unreadable++
+			continue
+		}
+		if v, ok := p["tok_s"].(float64); ok && v > 0 {
+			m := strOf(p, "model")
+			s := stats[m]
+			if s == nil {
+				s = &inferenceStat{mn: 1e18}
+				stats[m] = s
+				order = append(order, m)
+			}
+			s.n++
+			s.sum += v
+			if v < s.mn {
+				s.mn = v
+			}
+			if v > s.mx {
+				s.mx = v
+			}
+		}
+	}
+	return stats, order, unreadable
+}
+
 // runReport renders the statement. Numbers come only from the ledger;
 // "verified" deltas appear only when scans prove bytes actually moved.
 func runReport() {
@@ -325,6 +364,7 @@ func runReport() {
 		return
 	}
 	windows := loadScanWindows(events)
+	inferenceStats, inferenceOrder, unreadableInference := inferenceTokStats(events)
 
 	var aggs []scanAgg
 	var totalUnreadable int
@@ -473,6 +513,9 @@ func runReport() {
 		if totalUnreadable > 0 {
 			outMap["unreadable_findings"] = totalUnreadable
 		}
+		if unreadableInference > 0 {
+			outMap["unreadable_inference_rows"] = unreadableInference
+		}
 		out, _ := json.MarshalIndent(outMap, "", "  ")
 		fmt.Println(string(out))
 		return
@@ -482,6 +525,11 @@ func runReport() {
 		fmt.Fprintf(os.Stderr,
 			"fabi: report: %d resource.found event(s) have payloads that are not JSON objects and were excluded from these numbers\n",
 			totalUnreadable)
+	}
+	if unreadableInference > 0 {
+		fmt.Fprintf(os.Stderr,
+			"fabi: report: %d inference.measured event(s) have payloads that are not JSON objects and were excluded from tok/s statistics\n",
+			unreadableInference)
 	}
 
 	fmt.Println()
@@ -522,42 +570,10 @@ func runReport() {
 
 	// Measured inference throughput per model — the statement records
 	// execution reality, not just asset inventory.
-	type stat struct {
-		n           int
-		sum, mn, mx float64
-	}
-	stats := map[string]*stat{}
-	var order []string
-	for _, e := range events {
-		if e.kind != "inference.measured" {
-			continue
-		}
-		var p map[string]any
-		if err := json.Unmarshal([]byte(e.payload), &p); err != nil {
-			continue
-		}
-		if v, ok := p["tok_s"].(float64); ok && v > 0 {
-			m := strOf(p, "model")
-			s := stats[m]
-			if s == nil {
-				s = &stat{mn: 1e18}
-				stats[m] = s
-				order = append(order, m)
-			}
-			s.n++
-			s.sum += v
-			if v < s.mn {
-				s.mn = v
-			}
-			if v > s.mx {
-				s.mx = v
-			}
-		}
-	}
-	if len(order) > 0 {
+	if len(inferenceOrder) > 0 {
 		fmt.Println(tr("report.inference"))
-		for _, m := range order {
-			s := stats[m]
+		for _, m := range inferenceOrder {
+			s := inferenceStats[m]
 			fmt.Println(trf("report.infer.row",
 				m, s.n, s.sum/float64(s.n), s.mn, s.mx))
 		}
