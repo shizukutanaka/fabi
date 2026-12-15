@@ -2,6 +2,9 @@ package main
 
 import (
 	"encoding/json"
+	"fmt"
+	"io"
+	"net"
 	"net/http"
 	"net/http/httptest"
 	"strings"
@@ -175,6 +178,75 @@ func TestRunGoalTaskSurfacesUnreadableInferenceRows(t *testing.T) {
 	}
 	if got := p["unreadable_inference_rows"]; got != float64(1) {
 		t.Fatalf("unreadable_inference_rows = %#v, want 1; payload %#v", got, p)
+	}
+}
+
+func TestTUINotesUnreadableUsageEvidence(t *testing.T) {
+	l := testLedger(t)
+	newUsageOllamaFake(t)
+	insertPayload(t, l, 1000, "scan.started", `{"goos":"linux"}`)
+	insertPayload(t, l, 1001, "resource.found", `{"kind":"tool","name":"alpha","running":true,"scan":1000}`)
+	insertPayload(t, l, 1002, "inference.measured", `{broken`)
+
+	events := localEvents(l.allEvents(), l.importedRanges())
+	windows := loadScanWindows(events)
+	stdout, _ := captureBoth(t, func() { renderTUI(events, windows) })
+	if !strings.Contains(stdout, "1 task.executed/inference.measured") ||
+		!strings.Contains(stdout, "absence-based") {
+		t.Fatalf("tui does not note the unreadable usage evidence:\n%s", stdout)
+	}
+}
+
+func callServeGoal(t *testing.T, body string) (int, string) {
+	t.Helper()
+	client, server := net.Pipe()
+	done := make(chan struct{})
+	go func() {
+		serveGoal(server, body)
+		server.Close()
+		close(done)
+	}()
+	out, err := io.ReadAll(client)
+	if err != nil {
+		t.Fatal(err)
+	}
+	client.Close()
+	<-done
+
+	head, respBody, ok := strings.Cut(string(out), "\r\n\r\n")
+	if !ok {
+		t.Fatalf("malformed HTTP response: %q", out)
+	}
+	statusLine, _, _ := strings.Cut(head, "\r\n")
+	var status int
+	if _, err := fmt.Sscanf(statusLine, "HTTP/1.1 %d", &status); err != nil {
+		t.Fatalf("malformed HTTP status line %q: %v", statusLine, err)
+	}
+	return status, respBody
+}
+
+func TestServeGoalSurfacesUnreadableInferenceRows(t *testing.T) {
+	l := testLedger(t)
+	newUsageOllamaFake(t)
+	insertPayload(t, l, 1, "inference.measured", `{broken`)
+
+	status, body := callServeGoal(t, `{"goal":"explain this","run":true}`)
+	if status != 200 {
+		t.Fatalf("status = %d, want 200; body %q", status, body)
+	}
+	if !strings.Contains(body, `"unreadable_inference_rows":1`) {
+		t.Fatalf("serve /goal response lacks unreadable_inference_rows: %q", body)
+	}
+	events := l.events("task.executed")
+	if len(events) == 0 {
+		t.Fatal("serve /goal emitted no task.executed events")
+	}
+	p, ok := payloadObject(events[0])
+	if !ok {
+		t.Fatalf("task.executed payload is not an object: %q", events[0].payload)
+	}
+	if got := p["unreadable_inference_rows"]; got != float64(1) {
+		t.Fatalf("task.executed unreadable_inference_rows = %#v, want 1; payload %#v", got, p)
 	}
 }
 

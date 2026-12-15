@@ -320,6 +320,7 @@ func serveGoal(conn net.Conn, body string) {
 		var skipped []string
 		var prev string
 		stepNum := 0
+		unreadableInference := 0
 		for _, tn := range tasks {
 			p, ok := map[string]string{
 				"planning":    "Produce a short 5-step plan for: " + req.Goal,
@@ -337,7 +338,10 @@ func serveGoal(conn net.Conn, body string) {
 			if prev != "" {
 				p += "\n\nContext from previous step:\n" + trunc(prev, 600)
 			}
-			model := modelForTask(taskProfiles[tn])
+			model, unreadable := modelForTaskWithEvidence(taskProfiles[tn])
+			if unreadable > unreadableInference {
+				unreadableInference = unreadable
+			}
 			r, toks, wall, err := execPrompt(model, p)
 			if err != nil {
 				steps = append(steps, map[string]any{
@@ -346,11 +350,15 @@ func serveGoal(conn net.Conn, body string) {
 				break
 			}
 			stepNum++
-			l.emit("task.executed", map[string]any{
+			payload := map[string]any{
 				"ok": true, "model": model, "task": tn, "goal": req.Goal,
 				"step": stepNum, "via": "serve",
 				"tok_s": toks, "wall_s": wall.Seconds(),
-			})
+			}
+			if unreadable > 0 {
+				payload["unreadable_inference_rows"] = unreadable
+			}
+			l.emit("task.executed", payload)
 			steps = append(steps, map[string]any{
 				"task": tn, "model": model, "tok_s": toks,
 				"ttft_ms": r.ttftMs, "wall_s": wall.Seconds(),
@@ -360,6 +368,9 @@ func serveGoal(conn net.Conn, body string) {
 		}
 		resp["steps"] = steps
 		resp["executed"] = stepNum
+		if unreadableInference > 0 {
+			resp["unreadable_inference_rows"] = unreadableInference
+		}
 		if len(skipped) > 0 {
 			resp["skipped"] = skipped
 			// Actionable: is the estate's image engine reachable?
