@@ -232,7 +232,11 @@ func renderTUI(events []ledgerEvent, windows []scanWindow) {
 	}
 
 	// Doctor recommendations — the actionable part of the honest eye.
-	recs := computeRecommendations(events, windows, latest)
+	recs, unreadableUsage := computeRecommendationsWithUsage(events, windows, latest)
+	if unreadableUsage > 0 {
+		b.WriteString(fmt.Sprintf("  ⚠ %d task.executed/inference.measured row(s) are unreadable (payloads are not JSON objects); absence-based idle/never-invoked recommendations are suspended\n",
+			unreadableUsage))
+	}
 	var reclaim int64
 	for _, r := range recs {
 		if r.class == "remove" {
