@@ -123,7 +123,8 @@ func TestDoctorReportsUnreadableUsageEvidence(t *testing.T) {
 	jsonOut = false
 	_, stderr := captureBoth(t, func() { runDoctor() })
 	if !strings.Contains(stderr, "1 task.executed/inference.measured") ||
-		!strings.Contains(stderr, "absence-based") {
+		!strings.Contains(stderr, "absence-based") ||
+		!strings.Contains(stderr, "throughput-regression") {
 		t.Fatalf("doctor stderr lacks the unreadable usage consequence:\n%s", stderr)
 	}
 }
@@ -289,5 +290,58 @@ func TestReportSurfacesUnreadableInferenceRows(t *testing.T) {
 	stdout, _ := captureBoth(t, func() { runReport() })
 	if !strings.Contains(stdout, `"unreadable_inference_rows": 1`) {
 		t.Fatalf("report --json lacks unreadable_inference_rows:\n%s", stdout)
+	}
+}
+
+func hasThroughputRegressionRec(recs []recommendation, target string) bool {
+	for _, r := range recs {
+		if r.class == "investigate" && r.target == target {
+			return true
+		}
+	}
+	return false
+}
+
+func regressionMeasurementEvents() []ledgerEvent {
+	return []ledgerEvent{
+		{id: 1, ts: 1, kind: "inference.measured", payload: `{"model":"model-a","tok_s":100}`},
+		{id: 2, ts: 2, kind: "inference.measured", payload: `{"model":"model-a","tok_s":100}`},
+		{id: 3, ts: 3, kind: "inference.measured", payload: `{"model":"model-a","tok_s":40}`},
+		{id: 4, ts: 4, kind: "inference.measured", payload: `{"model":"model-a","tok_s":40}`},
+	}
+}
+
+func TestDoctorThroughputRegressionSuspendsWhenUsageEvidenceUnreadable(t *testing.T) {
+	newUsageOllamaFake(t)
+	windows := []scanWindow{{startTs: 1}}
+	latest := windows[0]
+	clean := regressionMeasurementEvents()
+
+	cleanRecs, cleanUnreadable := computeRecommendationsWithUsage(clean, windows, latest)
+	if cleanUnreadable != 0 {
+		t.Fatalf("clean unreadable = %d, want 0", cleanUnreadable)
+	}
+	if !hasThroughputRegressionRec(cleanRecs, "inference model-a") {
+		t.Fatalf("clean regression series produced no throughput regression rec: %#v", cleanRecs)
+	}
+
+	withBrokenInference := append(append([]ledgerEvent(nil), clean...),
+		ledgerEvent{id: 5, ts: 5, kind: "inference.measured", payload: `{broken`})
+	brokenInferenceRecs, brokenInferenceUnreadable := computeRecommendationsWithUsage(withBrokenInference, windows, latest)
+	if brokenInferenceUnreadable != 1 {
+		t.Fatalf("broken inference unreadable = %d, want 1", brokenInferenceUnreadable)
+	}
+	if hasThroughputRegressionRec(brokenInferenceRecs, "inference model-a") {
+		t.Fatalf("unreadable inference evidence did not suspend the throughput regression rec: %#v", brokenInferenceRecs)
+	}
+
+	withBrokenTask := append(append([]ledgerEvent(nil), clean...),
+		ledgerEvent{id: 5, ts: 5, kind: "task.executed", payload: `{broken`})
+	brokenTaskRecs, brokenTaskUnreadable := computeRecommendationsWithUsage(withBrokenTask, windows, latest)
+	if brokenTaskUnreadable != 1 {
+		t.Fatalf("broken task unreadable = %d, want 1", brokenTaskUnreadable)
+	}
+	if hasThroughputRegressionRec(brokenTaskRecs, "inference model-a") {
+		t.Fatalf("unreadable task evidence did not suspend the throughput regression rec: %#v", brokenTaskRecs)
 	}
 }
