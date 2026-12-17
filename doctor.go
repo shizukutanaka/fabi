@@ -146,7 +146,7 @@ func runDoctor() {
 	noteUnreadableUsage := func() {
 		if unreadableUsage > 0 && !jsonOut {
 			fmt.Fprintf(os.Stderr,
-				"fabi: doctor: %d task.executed/inference.measured event(s) have payloads that are not JSON objects and were excluded from usage evidence; absence-based idle/never-invoked recommendations are suspended\n",
+				"fabi: doctor: %d task.executed/inference.measured event(s) have payloads that are not JSON objects and were excluded from usage evidence; absence-based idle/never-invoked and throughput-regression recommendations are suspended\n",
 				unreadableUsage)
 		}
 	}
@@ -586,17 +586,19 @@ func computeRecommendationsWithUsage(events []ledgerEvent, windows []scanWindow,
 		toks float64
 	}
 	byModel := map[string][]meas{}
-	for _, e := range events {
-		if e.kind != "inference.measured" {
-			continue
-		}
-		var p map[string]any
-		if err := json.Unmarshal([]byte(e.payload), &p); err != nil {
-			continue
-		}
-		if v, ok := p["tok_s"].(float64); ok && v > 0 {
-			m := strOf(p, "model")
-			byModel[m] = append(byModel[m], meas{e.id, v})
+	if usage.unreadable == 0 {
+		for _, e := range events {
+			if e.kind != "inference.measured" {
+				continue
+			}
+			var p map[string]any
+			if err := json.Unmarshal([]byte(e.payload), &p); err != nil {
+				continue
+			}
+			if v, ok := p["tok_s"].(float64); ok && v > 0 {
+				m := strOf(p, "model")
+				byModel[m] = append(byModel[m], meas{e.id, v})
+			}
 		}
 	}
 	for model, ms := range byModel {
