@@ -1,6 +1,8 @@
 package main
 
 import (
+	"os"
+	"path/filepath"
 	"runtime"
 	"strings"
 	"testing"
@@ -118,6 +120,45 @@ func TestComputeRecommendations(t *testing.T) {
 	}
 	if !found {
 		t.Errorf("dup models produced no rec, got %v", recs)
+	}
+}
+
+func TestDuplicateReclaimIsPerGroup(t *testing.T) {
+	dir := t.TempDir()
+	writeSized := func(name string, size int, fill byte) string {
+		path := filepath.Join(dir, name)
+		content := make([]byte, size)
+		for i := range content {
+			content[i] = fill
+		}
+		if err := os.WriteFile(path, content, 0o644); err != nil {
+			t.Fatal(err)
+		}
+		return path
+	}
+	findings := []findingRec{
+		{id: 1, kind: "model", name: "a.gguf", size: 100, path: writeSized("a1.gguf", 100, 'a')},
+		{id: 2, kind: "model", name: "a.gguf", size: 100, path: writeSized("a2.gguf", 100, 'a')},
+		{id: 3, kind: "model", name: "b.gguf", size: 50, path: writeSized("b1.gguf", 50, 'b')},
+		{id: 4, kind: "model", name: "b.gguf", size: 50, path: writeSized("b2.gguf", 50, 'b')},
+	}
+	windows := []scanWindow{{findings: findings}}
+	recs := computeRecommendations(nil, windows, windows[0])
+
+	got := map[string]int64{}
+	for _, r := range recs {
+		if r.class == "remove" {
+			got[r.target] = r.reclaim
+		}
+	}
+	if len(got) != 2 {
+		t.Fatalf("remove recommendations = %d, want 2: %#v", len(got), recs)
+	}
+	if got["a.gguf"] != 100 {
+		t.Errorf("a.gguf reclaim = %d, want 100", got["a.gguf"])
+	}
+	if got["b.gguf"] != 50 {
+		t.Errorf("b.gguf reclaim = %d, want 50", got["b.gguf"])
 	}
 }
 

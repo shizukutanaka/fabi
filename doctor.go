@@ -385,7 +385,6 @@ func computeRecommendationsWithUsage(events []ledgerEvent, windows []scanWindow,
 			dupGroups[strings.ToLower(f.name)] = append(dupGroups[strings.ToLower(f.name)], f)
 		}
 	}
-	var dupReclaim int64
 	for name, group := range dupGroups {
 		if len(group) < 2 {
 			continue
@@ -397,6 +396,7 @@ func computeRecommendationsWithUsage(events []ledgerEvent, windows []scanWindow,
 			return group[i].path < group[j].path
 		})
 		keep := group[0]
+		var dupReclaim int64
 		var ev []int64
 		var detail strings.Builder
 		fmt.Fprintf(&detail, "keep: %s (%s)\n", orPath(keep.path), formatBytes(keep.size))
