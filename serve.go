@@ -424,7 +424,7 @@ func serveDoctor(conn net.Conn) {
 	l := openLedger()
 	defer l.close()
 	latest := map[string]map[string]any{}
-	for _, e := range l.events("doctor.recommendation") {
+	for _, e := range localEvents(l.events("doctor.recommendation"), l.importedRanges()) {
 		var p map[string]any
 		if err := json.Unmarshal([]byte(e.payload), &p); err != nil {
 			continue
@@ -643,7 +643,7 @@ func addPatternField(user *patternSet, field, value string) error {
 func serveDiff(conn net.Conn) {
 	l := openLedger()
 	defer l.close()
-	windows := loadScanWindows(l.allEvents())
+	windows := loadScanWindows(localEvents(l.allEvents(), l.importedRanges()))
 	if len(windows) < 2 {
 		writeJSON(conn, 200, map[string]any{"error": "need 2+ scans"})
 		return
@@ -706,7 +706,7 @@ func serveWhy(conn net.Conn, query string) {
 	term := strings.ToLower(target)
 	l := openLedger()
 	defer l.close()
-	events := l.allEvents()
+	events := localEvents(l.allEvents(), l.importedRanges())
 	byID := map[int64]ledgerEvent{}
 	for _, e := range events {
 		byID[e.id] = e
@@ -746,7 +746,7 @@ func serveWhy(conn net.Conn, query string) {
 func statusJSON() map[string]any {
 	l := openLedger()
 	defer l.close()
-	events := l.allEvents()
+	events := localEvents(l.allEvents(), l.importedRanges())
 	windows := loadScanWindows(events)
 	if len(windows) == 0 {
 		// Keep the documented shape (API.md) in every state: consumers
@@ -799,7 +799,7 @@ func statusJSON() map[string]any {
 func findingsJSON() map[string]any {
 	l := openLedger()
 	defer l.close()
-	windows := loadScanWindows(l.allEvents())
+	windows := loadScanWindows(localEvents(l.allEvents(), l.importedRanges()))
 	if len(windows) == 0 {
 		return map[string]any{"error": "no scans yet"}
 	}
