@@ -120,3 +120,42 @@ func TestComputeRecommendations(t *testing.T) {
 		t.Errorf("dup models produced no rec, got %v", recs)
 	}
 }
+
+func TestComputeRecommendationsRunningToolIsNotIdleWhenInstalledProbeFirst(t *testing.T) {
+	var windows []scanWindow
+	var id int64
+	for wi := 0; wi < 2; wi++ {
+		id++
+		installedID := id
+		id++
+		runningID := id
+		windows = append(windows, scanWindow{findings: []findingRec{
+			{id: installedID, kind: "tool", name: "Ollama", detail: "~/.ollama"},
+			{id: runningID, kind: "tool", name: "ollama.exe", detail: "1 proc", running: true},
+		}})
+	}
+	recs := computeRecommendations(nil, windows, windows[len(windows)-1])
+	for _, r := range recs {
+		if r.class == "idle" && r.target == "ollama" {
+			t.Fatalf("running tool was reported idle: %#v", r)
+		}
+	}
+
+	var installedOnly []scanWindow
+	for wi := 0; wi < 2; wi++ {
+		id++
+		installedOnly = append(installedOnly, scanWindow{findings: []findingRec{
+			{id: id, kind: "tool", name: "Ollama", detail: "~/.ollama"},
+		}})
+	}
+	recs = computeRecommendations(nil, installedOnly, installedOnly[len(installedOnly)-1])
+	foundIdle := false
+	for _, r := range recs {
+		if r.class == "idle" && r.target == "ollama" {
+			foundIdle = true
+		}
+	}
+	if !foundIdle {
+		t.Fatalf("positive control missing: installed-only tool did not produce the idle rec: %#v", recs)
+	}
+}

@@ -438,17 +438,25 @@ func computeRecommendationsWithUsage(events []ledgerEvent, windows []scanWindow,
 	toolStats := map[string]*toolStat{}
 	toolOrder := []string{}
 	for wi, w := range windows {
-		seen := map[string]bool{}
+		seenInstalled := map[string]bool{}
+		seenRunning := map[string]bool{}
 		for i := range w.findings {
 			f := &w.findings[i]
 			if f.kind != "tool" {
 				continue
 			}
 			key := normalizeToolName(f.name)
-			if seen[key] {
-				continue
+			if f.running {
+				if seenRunning[key] {
+					continue
+				}
+				seenRunning[key] = true
+			} else {
+				if seenInstalled[key] {
+					continue
+				}
+				seenInstalled[key] = true
 			}
-			seen[key] = true
 			st, ok := toolStats[key]
 			if !ok {
 				st = &toolStat{}
@@ -462,7 +470,9 @@ func computeRecommendationsWithUsage(events []ledgerEvent, windows []scanWindow,
 			}
 			if wi == len(windows)-1 {
 				cp := *f
-				st.latest = &cp
+				if st.latest == nil || (!st.latest.running && cp.running) {
+					st.latest = &cp
+				}
 			}
 			st.ids = append(st.ids, f.id)
 		}
