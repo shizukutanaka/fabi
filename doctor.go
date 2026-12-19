@@ -104,8 +104,10 @@ func loadScanWindows(events []ledgerEvent) []scanWindow {
 		if v, ok := p["scan"].(float64); ok {
 			ps = int64(v)
 		}
-		wi := windowOf(e.ts, ps)
-		windows[wi].findings = append(windows[wi].findings, f)
+		if len(windows) > 0 {
+			wi := windowOf(e.ts, ps)
+			windows[wi].findings = append(windows[wi].findings, f)
+		}
 	}
 	return windows
 }
