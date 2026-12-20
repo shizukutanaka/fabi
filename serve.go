@@ -9,6 +9,7 @@ import (
 	"os"
 	"os/signal"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"time"
 )
@@ -214,12 +215,51 @@ func isLoopbackHost(hostport string, portOptional bool) bool {
 	return h == "127.0.0.1" || h == "localhost" || h == "[::1]"
 }
 
+func queryHexByte(c byte) (byte, bool) {
+	switch {
+	case c >= '0' && c <= '9':
+		return c - '0', true
+	case c >= 'a' && c <= 'f':
+		return c - 'a' + 10, true
+	case c >= 'A' && c <= 'F':
+		return c - 'A' + 10, true
+	}
+	return 0, false
+}
+
+func decodeQueryValue(s string) string {
+	if !strings.ContainsAny(s, "%+") {
+		return s
+	}
+	out := make([]byte, 0, len(s))
+	for i := 0; i < len(s); i++ {
+		switch s[i] {
+		case '+':
+			out = append(out, ' ')
+		case '%':
+			if i+2 < len(s) {
+				hi, ok1 := queryHexByte(s[i+1])
+				lo, ok2 := queryHexByte(s[i+2])
+				if ok1 && ok2 {
+					out = append(out, hi<<4|lo)
+					i += 2
+					continue
+				}
+			}
+			out = append(out, s[i])
+		default:
+			out = append(out, s[i])
+		}
+	}
+	return string(out)
+}
+
 // serveRoute — GET /route?task=summarize: physics verdict as JSON.
 func serveRoute(conn net.Conn, query string) {
 	task := ""
 	for _, kv := range strings.Split(strings.TrimPrefix(query, "?"), "&") {
 		if p := strings.SplitN(kv, "=", 2); len(p) == 2 && p[0] == "task" {
-			task = p[1]
+			task = decodeQueryValue(p[1])
 		}
 	}
 	if task == "" {
@@ -390,9 +430,9 @@ func serveLedger(conn net.Conn, query string) {
 		if len(p) == 2 {
 			switch p[0] {
 			case "kind":
-				kind = p[1]
+				kind = decodeQueryValue(p[1])
 			case "n":
-				fmt.Sscanf(p[1], "%d", &n)
+				fmt.Sscanf(decodeQueryValue(p[1]), "%d", &n)
 			}
 		}
 	}
@@ -408,10 +448,8 @@ func serveLedger(conn net.Conn, query string) {
 		if kind != "" && e.kind != kind {
 			continue
 		}
-		var payload map[string]any
-		json.Unmarshal([]byte(e.payload), &payload)
 		out = append(out, map[string]any{
-			"id": e.id, "ts": e.ts, "kind": e.kind, "payload": payload,
+			"id": e.id, "ts": e.ts, "kind": e.kind, "payload": payloadJSONValue(e.payload),
 		})
 	}
 	writeJSON(conn, 200, map[string]any{
@@ -424,23 +462,31 @@ func serveDoctor(conn net.Conn) {
 	l := openLedger()
 	defer l.close()
 	latest := map[string]map[string]any{}
+	invalid := 0
 	for _, e := range localEvents(l.events("doctor.recommendation"), l.importedRanges()) {
-		var p map[string]any
-		if err := json.Unmarshal([]byte(e.payload), &p); err != nil {
+		p, ok := payloadObject(e)
+		if !ok {
+			invalid++
 			continue
 		}
-		if t, ok := p["target"].(string); ok {
+		if t, ok := p["target"].(string); ok && strings.TrimSpace(t) != "" {
 			p["event_id"] = e.id
 			latest[t] = p
+		} else {
+			invalid++
 		}
 	}
 	var out []map[string]any
 	for _, r := range latest {
 		out = append(out, r)
 	}
-	writeJSON(conn, 200, map[string]any{
+	resp := map[string]any{
 		"count": len(out), "recommendations": out,
-	})
+	}
+	if invalid > 0 {
+		resp["invalid_rows"] = invalid
+	}
+	writeJSON(conn, 200, resp)
 }
 
 // serveUnload: POST /unload — free VRAM via keep_alive:0 for every
@@ -493,10 +539,8 @@ func serveSSE(conn net.Conn) {
 		var latest []map[string]any
 		for _, e := range l.allEvents() {
 			if e.id > last {
-				var p map[string]any
-				json.Unmarshal([]byte(e.payload), &p)
 				latest = append(latest, map[string]any{
-					"id": e.id, "ts": e.ts, "kind": e.kind, "payload": p,
+					"id": e.id, "ts": e.ts, "kind": e.kind, "payload": payloadJSONValue(e.payload),
 				})
 				last = e.id
 			}
@@ -623,7 +667,9 @@ func addPatternField(user *patternSet, field, value string) error {
 		name, port := value, 0
 		if i := strings.LastIndexByte(value, ':'); i >= 0 {
 			name = value[:i]
-			fmt.Sscanf(value[i+1:], "%d", &port)
+			if n, err := strconv.Atoi(value[i+1:]); err == nil {
+				port = n
+			}
 		}
 		if strings.TrimSpace(name) == "" {
 			return fmt.Errorf("port needs a non-empty name, e.g. myservice:9000")
@@ -696,7 +742,7 @@ func serveWhy(conn net.Conn, query string) {
 	target := ""
 	for _, kv := range strings.Split(strings.TrimPrefix(query, "?"), "&") {
 		if p := strings.SplitN(kv, "=", 2); len(p) == 2 && p[0] == "target" {
-			target = p[1]
+			target = decodeQueryValue(p[1])
 		}
 	}
 	if target == "" {

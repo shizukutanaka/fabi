@@ -502,7 +502,13 @@ func probeModels(ctx context.Context) ([]Finding, error) {
 		manifests := filepath.Join(home, ".ollama", "models", "manifests")
 		if st, err := os.Stat(manifests); err == nil && st.IsDir() {
 			filepath.WalkDir(manifests, func(path string, d fs.DirEntry, err error) error {
-				if err != nil || ctx.Err() != nil || d.IsDir() {
+				if err != nil {
+					return nil
+				}
+				if ctx.Err() != nil {
+					return fs.SkipAll
+				}
+				if d.IsDir() {
 					return nil
 				}
 				rel, _ := filepath.Rel(manifests, path)
@@ -546,7 +552,13 @@ func probeModels(ctx context.Context) ([]Finding, error) {
 			continue
 		}
 		filepath.WalkDir(root, func(path string, d fs.DirEntry, err error) error {
-			if err != nil || ctx.Err() != nil || d.IsDir() {
+			if err != nil {
+				return nil
+			}
+			if ctx.Err() != nil {
+				return fs.SkipAll
+			}
+			if d.IsDir() {
 				return nil
 			}
 			ext := strings.ToLower(filepath.Ext(path))
