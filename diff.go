@@ -96,7 +96,7 @@ func runDiff(args []string) {
 	fmt.Println("─────────────────────────────────────────────")
 	if unreadable > 0 {
 		fmt.Fprintf(os.Stderr,
-			"fabi: diff: %d resource.found event(s) in the compared scans have payloads that are not JSON objects and were excluded from this comparison\n",
+			"fabi: diff: %d resource.found event(s) in the compared scans have payloads that are not readable as findings and were excluded from this comparison\n",
 			unreadable)
 	}
 	if len(added) == 0 && len(removed) == 0 {

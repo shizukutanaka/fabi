@@ -30,10 +30,10 @@ type findingRec struct {
 type scanWindow struct {
 	startTs  int64
 	findings []findingRec
-	// unreadable counts resource.found rows whose payload is not a
-	// JSON object (the import/export contract). They yield no finding,
-	// but consumers comparing windows (diff) report the count so a
-	// broken row is not mistaken for a vanished resource.
+	// unreadable counts resource.found rows whose payload cannot be
+	// read as a finding (not an object, or missing kind/name). They
+	// yield no finding, but consumers comparing windows (diff) report
+	// the count so a broken row is not mistaken for a vanished resource.
 	unreadable int
 }
 
@@ -90,6 +90,16 @@ func loadScanWindows(events []ledgerEvent) []scanWindow {
 		if err := json.Unmarshal([]byte(e.payload), &p); err != nil {
 			continue // unreachable: exportablePayload already parsed it
 		}
+		var ps int64
+		if v, ok := p["scan"].(float64); ok {
+			ps = int64(v)
+		}
+		if strings.TrimSpace(strOf(p, "kind")) == "" || strings.TrimSpace(strOf(p, "name")) == "" {
+			if len(windows) > 0 {
+				windows[windowOf(e.ts, ps)].unreadable++
+			}
+			continue
+		}
 		f := findingRec{
 			id:     e.id,
 			ts:     e.ts,
@@ -100,10 +110,6 @@ func loadScanWindows(events []ledgerEvent) []scanWindow {
 		}
 		f.size = int64(numOf(p, "size_bytes"))
 		f.running = p["running"] == true
-		var ps int64
-		if v, ok := p["scan"].(float64); ok {
-			ps = int64(v)
-		}
 		if len(windows) > 0 {
 			wi := windowOf(e.ts, ps)
 			windows[wi].findings = append(windows[wi].findings, f)
@@ -133,7 +139,7 @@ func runDoctor() {
 	noteUnreadable := func() {
 		if totalUnreadable > 0 && !jsonOut {
 			fmt.Fprintf(os.Stderr,
-				"fabi: doctor: %d resource.found event(s) have payloads that are not JSON objects and were excluded from this analysis\n",
+				"fabi: doctor: %d resource.found event(s) have payloads that are not readable as findings and were excluded from this analysis\n",
 				totalUnreadable)
 		}
 	}

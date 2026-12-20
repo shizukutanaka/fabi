@@ -420,15 +420,21 @@ func runReport() {
 		ts      int64
 	}
 	recLatest := map[string]recLite{}
+	invalidRecRows := 0
 	for _, e := range events {
 		if e.kind != "doctor.recommendation" {
 			continue
 		}
-		var p map[string]any
-		if err := json.Unmarshal([]byte(e.payload), &p); err != nil {
+		p, ok := payloadObject(e)
+		if !ok {
+			invalidRecRows++
 			continue
 		}
 		target := strOf(p, "target")
+		if strings.TrimSpace(target) == "" {
+			invalidRecRows++
+			continue
+		}
 		rl := recLite{
 			class:   strOf(p, "class"),
 			reclaim: int64(numOf(p, "reclaim_bytes")),
@@ -476,6 +482,31 @@ func runReport() {
 		}
 	}
 
+	// Control actions: model.unloaded events = VRAM actually freed —
+	// the statement counts what fabi controlled, not just observed.
+	var unloadN, unloadVia int
+	var vramFreed int64
+	invalidUnloadRows := 0
+	for _, e := range events {
+		if e.kind != "model.unloaded" {
+			continue
+		}
+		p, ok := payloadObject(e)
+		if !ok {
+			invalidUnloadRows++
+			continue
+		}
+		if strings.TrimSpace(strOf(p, "model")) == "" {
+			invalidUnloadRows++
+			continue
+		}
+		unloadN++
+		vramFreed += int64(numOf(p, "vram_freed"))
+		if strOf(p, "via") == "auto" {
+			unloadVia++
+		}
+	}
+
 	verified := first.modelBytes - latest.modelBytes
 	// The JSON field is named verified_reclaim: while the latest scan
 	// is partially unreadable the recorded drop is not a proven
@@ -516,6 +547,12 @@ func runReport() {
 		if unreadableInference > 0 {
 			outMap["unreadable_inference_rows"] = unreadableInference
 		}
+		if invalidRecRows > 0 {
+			outMap["invalid_recommendation_rows"] = invalidRecRows
+		}
+		if invalidUnloadRows > 0 {
+			outMap["invalid_control_rows"] = invalidUnloadRows
+		}
 		out, _ := json.MarshalIndent(outMap, "", "  ")
 		fmt.Println(string(out))
 		return
@@ -523,13 +560,23 @@ func runReport() {
 
 	if totalUnreadable > 0 {
 		fmt.Fprintf(os.Stderr,
-			"fabi: report: %d resource.found event(s) have payloads that are not JSON objects and were excluded from these numbers\n",
+			"fabi: report: %d resource.found event(s) have payloads that are not readable as findings and were excluded from these numbers\n",
 			totalUnreadable)
 	}
 	if unreadableInference > 0 {
 		fmt.Fprintf(os.Stderr,
 			"fabi: report: %d inference.measured event(s) have payloads that are not JSON objects and were excluded from tok/s statistics\n",
 			unreadableInference)
+	}
+	if invalidRecRows > 0 {
+		fmt.Fprintf(os.Stderr,
+			"fabi: report: %d doctor.recommendation event(s) are not readable as target-bearing recommendations and were excluded from these numbers\n",
+			invalidRecRows)
+	}
+	if invalidUnloadRows > 0 {
+		fmt.Fprintf(os.Stderr,
+			"fabi: report: %d model.unloaded event(s) are not readable as model-bearing control records and were excluded\n",
+			invalidUnloadRows)
 	}
 
 	fmt.Println()
@@ -604,24 +651,6 @@ func runReport() {
 		fmt.Println(tr("report.verified.none"))
 	}
 
-	// Control actions: model.unloaded events = VRAM actually freed —
-	// the statement counts what fabi controlled, not just observed.
-	var unloadN, unloadVia int
-	var vramFreed int64
-	for _, e := range events {
-		if e.kind != "model.unloaded" {
-			continue
-		}
-		var p map[string]any
-		if err := json.Unmarshal([]byte(e.payload), &p); err != nil {
-			continue
-		}
-		unloadN++
-		vramFreed += int64(numOf(p, "vram_freed"))
-		if strOf(p, "via") == "auto" {
-			unloadVia++
-		}
-	}
 	if unloadN > 0 {
 		fmt.Println(trf("report.control",
 			unloadN, formatBytes(vramFreed),
@@ -636,8 +665,7 @@ func runReport() {
 		if e.kind != "task.executed" {
 			continue
 		}
-		var p map[string]any
-		if json.Unmarshal([]byte(e.payload), &p) == nil {
+		if p, ok := payloadObject(e); ok {
 			if strOf(p, "goal") != "" {
 				steps++
 				goals[strOf(p, "goal")] = true
