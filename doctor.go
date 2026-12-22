@@ -31,9 +31,10 @@ type scanWindow struct {
 	startTs  int64
 	findings []findingRec
 	// unreadable counts resource.found rows whose payload cannot be
-	// read as a finding (not an object, or missing kind/name). They
-	// yield no finding, but consumers comparing windows (diff) report
-	// the count so a broken row is not mistaken for a vanished resource.
+	// read as a finding (not an object, missing kind/name, or carrying
+	// invalid size_bytes). They yield no finding, but consumers comparing
+	// windows (diff) report the count so a broken row is not mistaken for
+	// a vanished resource.
 	unreadable int
 }
 
@@ -73,32 +74,46 @@ func loadScanWindows(events []ledgerEvent) []scanWindow {
 		}
 		return wi
 	}
+	markUnreadable := func(ts int64, payloadScan int64) {
+		if len(windows) > 0 {
+			windows[windowOf(ts, payloadScan)].unreadable++
+		}
+	}
 	for _, e := range events {
 		if e.kind != "resource.found" {
 			continue
 		}
-		if !exportablePayload(e.payload) {
+		var raw map[string]json.RawMessage
+		if err := json.Unmarshal([]byte(e.payload), &raw); err != nil || raw == nil {
 			// Same contract as import/export. The old error-only
 			// check also let a `null` payload through, where it
 			// became a phantom finding with empty kind and name.
-			if len(windows) > 0 {
-				windows[windowOf(e.ts, 0)].unreadable++
-			}
+			markUnreadable(e.ts, 0)
 			continue
+		}
+		var ps int64
+		if scanRaw, ok := raw["scan"]; ok {
+			var scan float64
+			if json.Unmarshal(scanRaw, &scan) == nil {
+				ps = int64(scan)
+			}
 		}
 		var p map[string]any
 		if err := json.Unmarshal([]byte(e.payload), &p); err != nil {
-			continue // unreachable: exportablePayload already parsed it
-		}
-		var ps int64
-		if v, ok := p["scan"].(float64); ok {
-			ps = int64(v)
+			markUnreadable(e.ts, ps)
+			continue
 		}
 		if strings.TrimSpace(strOf(p, "kind")) == "" || strings.TrimSpace(strOf(p, "name")) == "" {
-			if len(windows) > 0 {
-				windows[windowOf(e.ts, ps)].unreadable++
-			}
+			markUnreadable(e.ts, ps)
 			continue
+		}
+		var size int64
+		if sizeRaw, exists := raw["size_bytes"]; exists {
+			err := json.Unmarshal(sizeRaw, &size)
+			if string(sizeRaw) == "null" || err != nil || size < 0 {
+				markUnreadable(e.ts, ps)
+				continue
+			}
 		}
 		f := findingRec{
 			id:     e.id,
@@ -106,9 +121,9 @@ func loadScanWindows(events []ledgerEvent) []scanWindow {
 			kind:   strOf(p, "kind"),
 			name:   strOf(p, "name"),
 			detail: strOf(p, "detail"),
+			size:   size,
 			path:   strOf(p, "path"),
 		}
-		f.size = int64(numOf(p, "size_bytes"))
 		f.running = p["running"] == true
 		if len(windows) > 0 {
 			wi := windowOf(e.ts, ps)
