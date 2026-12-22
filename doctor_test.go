@@ -42,3 +42,63 @@ func TestLoadScanWindowsPlacesFindingInStartedScan(t *testing.T) {
 		t.Fatalf("finding = %#v, want tool alpha", got)
 	}
 }
+
+func TestLoadScanWindowsRejectsInvalidSizeBytes(t *testing.T) {
+	cases := []struct {
+		name    string
+		payload string
+	}{
+		{"negative", `{"kind":"model","name":"bad","size_bytes":-9000,"scan":1000}`},
+		{"string", `{"kind":"model","name":"bad","size_bytes":"5000","scan":1000}`},
+		{"fractional", `{"kind":"model","name":"bad","size_bytes":1.5,"scan":1000}`},
+		{"bool", `{"kind":"model","name":"bad","size_bytes":true,"scan":1000}`},
+		{"null", `{"kind":"model","name":"bad","size_bytes":null,"scan":1000}`},
+		{"unrepresentable", `{"kind":"model","name":"bad","size_bytes":1e999,"scan":1000}`},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			events := []ledgerEvent{
+				{id: 1, ts: 1000, kind: "scan.started", payload: `{"goos":"linux"}`},
+				{id: 2, ts: 1001, kind: "resource.found", payload: tc.payload},
+			}
+
+			windows := loadScanWindows(events)
+			if len(windows) != 1 {
+				t.Fatalf("windows = %d, want 1", len(windows))
+			}
+			if len(windows[0].findings) != 0 {
+				t.Fatalf("findings = %#v, want no finding for invalid size_bytes", windows[0].findings)
+			}
+			if windows[0].unreadable != 1 {
+				t.Fatalf("unreadable = %d, want 1", windows[0].unreadable)
+			}
+		})
+	}
+}
+
+func TestLoadScanWindowsAcceptsValidAndMissingSizeBytes(t *testing.T) {
+	events := []ledgerEvent{
+		{id: 1, ts: 1000, kind: "scan.started", payload: `{"goos":"linux"}`},
+		{id: 2, ts: 1001, kind: "resource.found", payload: `{"kind":"model","name":"sized","size_bytes":5000,"scan":1000}`},
+		{id: 3, ts: 1002, kind: "resource.found", payload: `{"kind":"model","name":"zero","size_bytes":0,"scan":1000}`},
+		{id: 4, ts: 1003, kind: "resource.found", payload: `{"kind":"model","name":"missing","scan":1000}`},
+	}
+
+	windows := loadScanWindows(events)
+	if len(windows) != 1 {
+		t.Fatalf("windows = %d, want 1", len(windows))
+	}
+	if len(windows[0].findings) != 3 {
+		t.Fatalf("findings = %#v, want 3 valid findings", windows[0].findings)
+	}
+	wantSizes := []int64{5000, 0, 0}
+	for i, want := range wantSizes {
+		if windows[0].findings[i].size != want {
+			t.Fatalf("finding %d size = %d, want %d", i, windows[0].findings[i].size, want)
+		}
+	}
+	if windows[0].unreadable != 0 {
+		t.Fatalf("unreadable = %d, want 0", windows[0].unreadable)
+	}
+}
