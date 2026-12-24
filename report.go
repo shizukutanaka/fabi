@@ -352,6 +352,18 @@ func inferenceTokStats(events []ledgerEvent) (map[string]*inferenceStat, []strin
 	return stats, order, unreadable
 }
 
+func optionalNonNegativeInt64(raw map[string]json.RawMessage, key string) (int64, bool) {
+	rawValue, exists := raw[key]
+	if !exists {
+		return 0, true
+	}
+	var n int64
+	if strings.TrimSpace(string(rawValue)) == "null" || json.Unmarshal(rawValue, &n) != nil || n < 0 {
+		return 0, false
+	}
+	return n, true
+}
+
 // runReport renders the statement. Numbers come only from the ledger;
 // "verified" deltas appear only when scans prove bytes actually moved.
 func runReport() {
@@ -425,6 +437,11 @@ func runReport() {
 		if e.kind != "doctor.recommendation" {
 			continue
 		}
+		var raw map[string]json.RawMessage
+		if err := json.Unmarshal([]byte(e.payload), &raw); err != nil || raw == nil {
+			invalidRecRows++
+			continue
+		}
 		p, ok := payloadObject(e)
 		if !ok {
 			invalidRecRows++
@@ -435,9 +452,14 @@ func runReport() {
 			invalidRecRows++
 			continue
 		}
+		reclaim, validReclaim := optionalNonNegativeInt64(raw, "reclaim_bytes")
+		if !validReclaim {
+			invalidRecRows++
+			continue
+		}
 		rl := recLite{
 			class:   strOf(p, "class"),
-			reclaim: int64(numOf(p, "reclaim_bytes")),
+			reclaim: reclaim,
 			ts:      e.ts,
 		}
 		if cur, ok := recLatest[target]; !ok || rl.ts >= cur.ts {
@@ -491,6 +513,11 @@ func runReport() {
 		if e.kind != "model.unloaded" {
 			continue
 		}
+		var raw map[string]json.RawMessage
+		if err := json.Unmarshal([]byte(e.payload), &raw); err != nil || raw == nil {
+			invalidUnloadRows++
+			continue
+		}
 		p, ok := payloadObject(e)
 		if !ok {
 			invalidUnloadRows++
@@ -500,8 +527,13 @@ func runReport() {
 			invalidUnloadRows++
 			continue
 		}
+		freed, validFreed := optionalNonNegativeInt64(raw, "vram_freed")
+		if !validFreed {
+			invalidUnloadRows++
+			continue
+		}
 		unloadN++
-		vramFreed += int64(numOf(p, "vram_freed"))
+		vramFreed += freed
 		if strOf(p, "via") == "auto" {
 			unloadVia++
 		}
@@ -570,12 +602,12 @@ func runReport() {
 	}
 	if invalidRecRows > 0 {
 		fmt.Fprintf(os.Stderr,
-			"fabi: report: %d doctor.recommendation event(s) are not readable as target-bearing recommendations and were excluded from these numbers\n",
+			"fabi: report: %d doctor.recommendation event(s) are invalid recommendation records and were excluded from these numbers\n",
 			invalidRecRows)
 	}
 	if invalidUnloadRows > 0 {
 		fmt.Fprintf(os.Stderr,
-			"fabi: report: %d model.unloaded event(s) are not readable as model-bearing control records and were excluded\n",
+			"fabi: report: %d model.unloaded event(s) are invalid control records and were excluded\n",
 			invalidUnloadRows)
 	}
 
