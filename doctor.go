@@ -32,9 +32,9 @@ type scanWindow struct {
 	findings []findingRec
 	// unreadable counts resource.found rows whose payload cannot be
 	// read as a finding (not an object, missing kind/name, or carrying
-	// invalid size_bytes). They yield no finding, but consumers comparing
-	// windows (diff) report the count so a broken row is not mistaken for
-	// a vanished resource.
+	// invalid size_bytes or an invalid scan correlation). They yield no
+	// finding, but consumers comparing windows (diff) report the count so
+	// a broken row is not mistaken for a vanished resource.
 	unreadable int
 }
 
@@ -93,9 +93,10 @@ func loadScanWindows(events []ledgerEvent) []scanWindow {
 		}
 		var ps int64
 		if scanRaw, ok := raw["scan"]; ok {
-			var scan float64
-			if json.Unmarshal(scanRaw, &scan) == nil {
-				ps = int64(scan)
+			err := json.Unmarshal(scanRaw, &ps)
+			if string(scanRaw) == "null" || err != nil || ps < 0 {
+				markUnreadable(e.ts, 0)
+				continue
 			}
 		}
 		var p map[string]any

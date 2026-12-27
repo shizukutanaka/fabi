@@ -77,6 +77,67 @@ func TestLoadScanWindowsRejectsInvalidSizeBytes(t *testing.T) {
 	}
 }
 
+func TestLoadScanWindowsRejectsInvalidScanCorrelation(t *testing.T) {
+	cases := []struct {
+		name    string
+		payload string
+	}{
+		{"fractional", `{"kind":"model","name":"bad","scan":1000.9}`},
+		{"negative", `{"kind":"model","name":"bad","scan":-1000}`},
+		{"string", `{"kind":"model","name":"bad","scan":"1000"}`},
+		{"bool", `{"kind":"model","name":"bad","scan":true}`},
+		{"null", `{"kind":"model","name":"bad","scan":null}`},
+		{"unrepresentable", `{"kind":"model","name":"bad","scan":1e20}`},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			events := []ledgerEvent{
+				{id: 1, ts: 1000, kind: "scan.started", payload: `{"goos":"linux"}`},
+				{id: 2, ts: 1001, kind: "resource.found", payload: tc.payload},
+			}
+
+			windows := loadScanWindows(events)
+			if len(windows) != 1 {
+				t.Fatalf("windows = %d, want 1", len(windows))
+			}
+			if len(windows[0].findings) != 0 {
+				t.Fatalf("findings = %#v, want no finding for invalid scan", windows[0].findings)
+			}
+			if windows[0].unreadable != 1 {
+				t.Fatalf("unreadable = %d, want 1", windows[0].unreadable)
+			}
+		})
+	}
+}
+
+func TestLoadScanWindowsInvalidScanUsesTimestampForUnreadableAttribution(t *testing.T) {
+	events := []ledgerEvent{
+		{id: 1, ts: 100, kind: "scan.started", payload: `{"goos":"linux"}`},
+		{id: 2, ts: 200, kind: "scan.started", payload: `{"goos":"linux"}`},
+		{id: 3, ts: 250, kind: "resource.found", payload: `{"kind":"tool","name":"correlated","scan":100}`},
+		{id: 4, ts: 251, kind: "resource.found", payload: `{"kind":"tool","name":"bad","scan":100.9}`},
+		{id: 5, ts: 252, kind: "resource.found", payload: `{"kind":"tool","name":"fallback"}`},
+	}
+
+	windows := loadScanWindows(events)
+	if len(windows) != 2 {
+		t.Fatalf("windows = %d, want 2", len(windows))
+	}
+	if len(windows[0].findings) != 1 || windows[0].findings[0].name != "correlated" {
+		t.Fatalf("window 100 findings = %#v, want only the integer-scan finding", windows[0].findings)
+	}
+	if windows[0].unreadable != 0 {
+		t.Fatalf("window 100 unreadable = %d, want 0", windows[0].unreadable)
+	}
+	if len(windows[1].findings) != 1 || windows[1].findings[0].name != "fallback" {
+		t.Fatalf("window 200 findings = %#v, want only the timestamp-fallback finding", windows[1].findings)
+	}
+	if windows[1].unreadable != 1 {
+		t.Fatalf("window 200 unreadable = %d, want 1", windows[1].unreadable)
+	}
+}
+
 func TestLoadScanWindowsAcceptsValidAndMissingSizeBytes(t *testing.T) {
 	events := []ledgerEvent{
 		{id: 1, ts: 1000, kind: "scan.started", payload: `{"goos":"linux"}`},
