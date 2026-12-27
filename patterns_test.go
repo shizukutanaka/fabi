@@ -6,6 +6,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"strings"
 	"testing"
@@ -366,6 +367,93 @@ func TestInstallPatternPackRejectsUnknownFields(t *testing.T) {
 				}
 			} else if _, statErr := os.Stat(path); !os.IsNotExist(statErr) {
 				t.Fatalf("rejected pack wrote a user file: %v", statErr)
+			}
+		})
+	}
+}
+
+func TestPatternInstallCLIExitsNonzeroOnFailure(t *testing.T) {
+	if os.Getenv("FABI_PATTERN_INSTALL_HELPER") == "1" {
+		os.Args = []string{"fabi", "pattern", "install", os.Getenv("FABI_PATTERN_INSTALL_URL")}
+		main()
+		return
+	}
+
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/bad.json":
+			_, _ = io.WriteString(w, `{bad json`)
+		case "/empty.json":
+			_, _ = io.WriteString(w, `{}`)
+		default:
+			_, _ = io.WriteString(w, `{"exePatterns":["ok.exe"]}`)
+		}
+	}))
+	defer server.Close()
+
+	baseEnv := make([]string, 0, len(os.Environ()))
+	for _, kv := range os.Environ() {
+		if strings.HasPrefix(kv, "FABI_PATTERN_INSTALL_HELPER=") ||
+			strings.HasPrefix(kv, "FABI_PATTERN_INSTALL_URL=") ||
+			strings.HasPrefix(kv, "FABI_HOME=") ||
+			strings.HasPrefix(kv, "FABI_LANG=") {
+			continue
+		}
+		baseEnv = append(baseEnv, kv)
+	}
+
+	tests := []struct {
+		name    string
+		url     string
+		wantOut string
+		broken  bool
+	}{
+		{"invalid url", "not-a-url", "need http(s) URL", false},
+		{"fetch failure", "http://127.0.0.1:1/patterns.json", "fetch failed", false},
+		{"malformed pack", server.URL + "/bad.json", "not a pattern pack", false},
+		{"empty pack", server.URL + "/empty.json", "pack was empty", false},
+		{"malformed existing user file", server.URL + "/ok.json", "refusing to overwrite user patterns", true},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			home := t.TempDir()
+			broken := []byte(`{"exePatterns": [`)
+			if tc.broken {
+				if err := os.WriteFile(filepath.Join(home, "patterns.json"), broken, 0644); err != nil {
+					t.Fatal(err)
+				}
+			}
+			cmd := exec.Command(os.Args[0], "-test.run=^TestPatternInstallCLIExitsNonzeroOnFailure$")
+			cmd.Env = append(baseEnv,
+				"FABI_PATTERN_INSTALL_HELPER=1",
+				"FABI_PATTERN_INSTALL_URL="+tc.url,
+				"FABI_HOME="+home,
+				"FABI_LANG=en",
+			)
+			out, err := cmd.CombinedOutput()
+			if err == nil {
+				t.Fatalf("failed pattern install exited successfully; output %q", out)
+			}
+			exitErr, ok := err.(*exec.ExitError)
+			if !ok {
+				t.Fatalf("helper process failure was not an exit status: %v; output %q", err, out)
+			}
+			if exitErr.ExitCode() != 1 {
+				t.Fatalf("failed pattern install exit code = %d, want 1; output %q", exitErr.ExitCode(), out)
+			}
+			if !strings.Contains(string(out), tc.wantOut) {
+				t.Fatalf("failure output lost the install error %q: %q", tc.wantOut, out)
+			}
+			got, statErr := os.ReadFile(filepath.Join(home, "patterns.json"))
+			if tc.broken {
+				if statErr != nil {
+					t.Fatal(statErr)
+				}
+				if string(got) != string(broken) {
+					t.Fatalf("failed install changed malformed patterns.json\nbefore: %q\nafter:  %q", broken, got)
+				}
+			} else if !os.IsNotExist(statErr) {
+				t.Fatalf("failed install wrote patterns.json: %v", statErr)
 			}
 		})
 	}
