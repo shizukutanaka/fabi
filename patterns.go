@@ -143,11 +143,15 @@ func readUserPatterns(path string) (patternSet, error) {
 //
 //	fields: exe | cmd | scripthost | dir | modelroot | pkgtool |
 //	        pkgruntime | port (name:port e.g. "mysvc:9000")
-func runPattern(args []string) {
+func runPattern(args []string) error {
+	installMode := len(args) == 2 && args[0] == "install"
 	dir, err := ledgerDir()
 	if err != nil {
 		fmt.Println("fabi pattern:", err)
-		return
+		if installMode {
+			return err
+		}
+		return nil
 	}
 	path := filepath.Join(dir, "patterns.json")
 
@@ -156,14 +160,17 @@ func runPattern(args []string) {
 		fmt.Fprintf(os.Stderr,
 			"fabi: %s is malformed (%v) — refusing to overwrite user patterns\n",
 			path, err)
-		return
+		if installMode {
+			return err
+		}
+		return nil
 	}
 
 	if len(args) == 0 || args[0] == "list" {
 		if jsonOut {
 			out, _ := json.MarshalIndent(user, "", "  ")
 			fmt.Println(string(out))
-			return
+			return nil
 		}
 		fmt.Println(tr("pattern.hdr"))
 		fmt.Println("─────────────────────────────────────────────")
@@ -188,12 +195,11 @@ func runPattern(args []string) {
 		if empty {
 			fmt.Println(tr("pattern.none"))
 		}
-		return
+		return nil
 	}
 
-	if args[0] == "install" && len(args) == 2 {
-		installPatternPack(args[1], path, &user)
-		return
+	if installMode {
+		return installPatternPack(args[1], path, &user)
 	}
 
 	if args[0] != "add" || len(args) != 3 {
@@ -201,21 +207,22 @@ func runPattern(args []string) {
 		fmt.Println(tr("pattern.hint.install"))
 		fmt.Println(tr("pattern.example1"))
 		fmt.Println(tr("pattern.example2"))
-		return
+		return nil
 	}
 	field, value := args[1], args[2]
 	if err := addPatternField(&user, field, value); err != nil {
 		fmt.Println("fabi pattern:", err)
-		return
+		return nil
 	}
 
 	b, _ := json.MarshalIndent(user, "", "  ")
 	if err := os.WriteFile(path, b, 0644); err != nil {
 		fmt.Println("fabi pattern:", err)
-		return
+		return nil
 	}
 	activePatterns = nil // reload on next use
 	fmt.Println(trf("pattern.added", field, value))
+	return nil
 }
 
 // installPatternPack fetches a community pattern pack (JSON with the

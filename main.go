@@ -156,7 +156,9 @@ func main() {
 				pargs = append(pargs, a)
 			}
 		}
-		runPattern(pargs)
+		if err := runPattern(pargs); err != nil {
+			os.Exit(1)
+		}
 	case "diff":
 		var dargs []string
 		for _, a := range os.Args[2:] {
